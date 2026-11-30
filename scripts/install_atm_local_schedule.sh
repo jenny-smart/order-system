@@ -52,9 +52,8 @@ os.chdir(repo_dir)
 sys.path.insert(0, repo_dir)
 from memo_system.atm_schedule import load_config, scheduled_slots
 config, calendar = load_config()
-from datetime import datetime
-from zoneinfo import ZoneInfo
-assert datetime.now(ZoneInfo(config["timezone"])).date().isoformat() in calendar["days"], "請先更新辦公日曆"
+# ATM 待付款排程遇例假日照常執行，不再檢查今天是否在辦公日曆裡
+# （辦公日曆資料只是保留給 --check 顯示用，不影響排程本身是否執行）。
 # macOS 不允許 LaunchAgent 存取 Documents；使用獨立執行副本。
 runtime_dir = Path(os.getenv("ATM_RUNTIME_DIR", str(
     Path.home() / "Library" / "Application Support" / "LemonClean" / "atm-runtime"
