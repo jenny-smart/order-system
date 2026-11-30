@@ -1,11 +1,15 @@
 # ============================================================
 # 檔名：change_order.py
-# 版本：v3.9
+# 版本：v3.10
 # 模組：清潔異動模組：車馬費 / 異動服務收款 / 異動服務退款
 # 建立日期：2026-06-22
-# 最後更新：2026-11-19
+# 最後更新：2026-11-30
 #
 # Change Log
+# v3.10（2026-11-30）
+# - 回寫系統（階段 B）加收金流／退款金流不得空白（同 tool-system #518）：
+#   扣／回／返儲值金類一律填「儲值金」；其他取 R 欄，R 空白就不回寫該列並提示（其他列照常）。
+#   掃描時先標出缺 R 的列（get_pending_rows → flow_missing），回填前就警示，不用等匯出訂單才發現。
 # v3.9（2026-11-19）
 # - 取消服務（待退款）一般客異動費改為依工作天數：服務前4個工作天以上 5%、
 #   2-3個工作天 30%、0-1個工作天 50%（原本一律 5%）；VIP 仍免收。
@@ -1908,11 +1912,48 @@ def get_pending_rows(region: str, row_spec: str = None, ui_logger=None):
             "k_note": _sheet_cell(row, "K"),
             "refund_invoice_type": _sheet_cell(row, "Y") if kind == "refund" else "",
             "amount": amount,
+            "flow_missing": missing_payment_flow(status, row),  # v3.10：回填前就警示
             "raw": row,
         })
 
     log(f"掃描到 {len(pending)} 筆待回填資料" + (f"（指定列號：{row_spec}）" if row_spec else ""))
+    flow_missing = [p for p in pending if p["flow_missing"]]
+    if flow_missing:
+        log(f"⚠️ {len(flow_missing)} 筆 R 欄付款方式空白（加收／退款金流不得空白），補 R 欄前不會回寫："
+            + "、".join(f"第{p['sheet_row']}列 {p['order_no']}" for p in flow_missing))
     return pending
+
+
+# v3.10（2026-11-30 Jenny）：加收金流／退款金流不得空白；扣／回／返儲值金的金流就是「儲值金」
+STATUS_STORED_VALUE_FLOW = {"待扣儲值金", "已扣儲值金", "待回儲值金", "待返儲值金", "已返儲值金"}
+
+
+def payment_flow_for(status: str, raw: list) -> str:
+    """回寫後台的加收金流／退款金流：儲值金類固定「儲值金」，其他取 R 欄（ATM 類統一寫 ATM）。"""
+    if status in STATUS_STORED_VALUE_FLOW:
+        return "儲值金"
+    if status in STATUS_PENDING_REFUND_ALIASES or status in STATUS_DONE_REFUND_ALIASES:
+        return _sheet_refund_payway(raw)
+    return str(_sheet_cell(raw, "R") or "").strip()
+
+
+def missing_payment_flow(status: str, raw: list) -> str:
+    """回寫成加收／退款狀態卻沒有金流 → 回傳提示文字；不需要或有值回傳空字串。"""
+    if payment_flow_for(status, raw):
+        return ""
+    if status in STATUS_PENDING_CHARGE_ALIASES or status in STATUS_DONE_CHARGE_ALIASES:
+        return "R 欄付款方式空白：加收金流不得空白，請先補 R 欄"
+    if status in STATUS_PENDING_REFUND_ALIASES or status in STATUS_DONE_REFUND_ALIASES:
+        return "R 欄付款方式空白：退款金流不得空白，請先補 R 欄"
+    return ""
+
+
+def _set_flow_field(form_data: dict, controls: dict, names: list, value, label: str, **kwargs) -> None:
+    """金流欄位一定要寫進表單；值空白或找不到後台欄位就停，不送出。"""
+    if not str(value or "").strip():
+        raise RuntimeError(f"{label}空白，未回寫")
+    if not _set_field(form_data, controls, names, value, **kwargs):
+        raise RuntimeError(f"找不到後台「{label}」欄位，未回寫")
 
 
 def apply_sheet_row_to_form(form_data: dict, controls: dict, item: dict,
@@ -1940,14 +1981,18 @@ def apply_sheet_row_to_form(form_data: dict, controls: dict, item: dict,
                            keywords=["財務備註"], ui_logger=ui_logger)
         return
 
+    flow_error = missing_payment_flow(status, raw)
+    if flow_error:
+        raise RuntimeError(f"{flow_error}，未回寫")
+
     if status in STATUS_PENDING_CHARGE_ALIASES:
         _set_radio_value(form_data, controls, "isCharge", "1", ui_logger=ui_logger)
         _set_progress_done(form_data, controls, ui_logger=ui_logger)
         _set_field(form_data, controls, FIELD_CHARGE_DATE, charge_date,
                    keywords=["加收日期", "收款日期", "收款時間"], fallback_name="chargeDate", ui_logger=ui_logger)
-        charge_payment = "儲值金" if status == "待扣儲值金" else _sheet_cell(raw, "R")
-        _set_field(form_data, controls, FIELD_CHARGE_PAYMENT, charge_payment,
-                   keywords=["加收金流", "收款方式", "收款金流"], fallback_name="chargePayment", ui_logger=ui_logger)
+        charge_payment = payment_flow_for(status, raw)
+        _set_flow_field(form_data, controls, FIELD_CHARGE_PAYMENT, charge_payment, "加收金流",
+                        keywords=["加收金流", "收款方式", "收款金流"], fallback_name="chargePayment", ui_logger=ui_logger)
         _set_field(form_data, controls, FIELD_CHARGE_AMOUNT, _sheet_cell(raw, "N"),
                    keywords=["加收金額", "收款金額"], fallback_name="chargeAmount", ui_logger=ui_logger)
         _set_field(form_data, controls, FIELD_CHARGE_INVOICE, charge_invoice,
@@ -1972,9 +2017,9 @@ def apply_sheet_row_to_form(form_data: dict, controls: dict, item: dict,
                    keywords=["退款金額"], fallback_name="refundAmount", ui_logger=ui_logger)
         _set_field(form_data, controls, FIELD_REFUND_NUMBER, _sheet_cell(raw, "AB"),
                    keywords=["折讓單號碼", "退款編號"], fallback_name="refundNumber", ui_logger=ui_logger)
-        refund_flow = "儲值金" if status == "待返儲值金" else _sheet_refund_payway(raw)
-        _set_field(form_data, controls, FIELD_REFUND_FLOW, refund_flow,
-                   keywords=["退款金流"], ui_logger=ui_logger)
+        refund_flow = payment_flow_for(status, raw)
+        _set_flow_field(form_data, controls, FIELD_REFUND_FLOW, refund_flow, "退款金流",
+                        keywords=["退款金流"], ui_logger=ui_logger)
         refund_note = _build_refund_note(backend_note, refund_date)
         _set_field(form_data, controls, FIELD_REFUND_NOTE, refund_note,
                    keywords=["待退備註", "退款備註"], fallback_name="refundNote", ui_logger=ui_logger)
@@ -1989,9 +2034,9 @@ def apply_sheet_row_to_form(form_data: dict, controls: dict, item: dict,
         _set_progress_done(form_data, controls, ui_logger=ui_logger)
         _set_field(form_data, controls, FIELD_CHARGE_DATE, charge_date,
                    keywords=["加收日期", "收款日期", "收款時間"], fallback_name="chargeDate", ui_logger=ui_logger)
-        charge_payment = "儲值金" if status == "已扣儲值金" else _sheet_cell(raw, "R")
-        _set_field(form_data, controls, FIELD_CHARGE_PAYMENT, charge_payment,
-                   keywords=["加收金流", "收款方式", "收款金流"], fallback_name="chargePayment", ui_logger=ui_logger)
+        charge_payment = payment_flow_for(status, raw)
+        _set_flow_field(form_data, controls, FIELD_CHARGE_PAYMENT, charge_payment, "加收金流",
+                        keywords=["加收金流", "收款方式", "收款金流"], fallback_name="chargePayment", ui_logger=ui_logger)
         _set_field(form_data, controls, FIELD_CHARGE_AMOUNT, _sheet_cell(raw, "N"),
                    keywords=["加收金額", "收款金額"], fallback_name="chargeAmount", ui_logger=ui_logger)
         _set_field(form_data, controls, FIELD_CHARGE_INVOICE, charge_invoice,
@@ -2032,9 +2077,9 @@ def apply_sheet_row_to_form(form_data: dict, controls: dict, item: dict,
                    keywords=["退款金額"], fallback_name="refundAmount", ui_logger=ui_logger)
         _set_field(form_data, controls, FIELD_REFUND_NUMBER, _sheet_cell(raw, "AB"),
                    keywords=["折讓單號碼", "退款編號"], fallback_name="refundNumber", ui_logger=ui_logger)
-        refund_flow = "儲值金" if status == "已返儲值金" else _sheet_refund_payway(raw)
-        _set_field(form_data, controls, FIELD_REFUND_FLOW, refund_flow,
-                   keywords=["退款金流"], ui_logger=ui_logger)
+        refund_flow = payment_flow_for(status, raw)
+        _set_flow_field(form_data, controls, FIELD_REFUND_FLOW, refund_flow, "退款金流",
+                        keywords=["退款金流"], ui_logger=ui_logger)
         refund_note = _build_refund_note(backend_note, refund_date)
         _set_field(form_data, controls, FIELD_REFUND_NOTE, refund_note,
                    keywords=["待退備註", "退款備註"], fallback_name="refundNote", ui_logger=ui_logger)

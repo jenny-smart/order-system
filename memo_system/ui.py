@@ -3,6 +3,9 @@
 # 說明：整併進 tool-system，包成 render_memo_system() 供
 #       pages/訂單系統.py 呼叫。
 # 更新記錄：
+# 2026-11-30
+# - 服務異動階段 B：R 欄付款方式空白（加收／退款金流不得空白）的列掃描後先列出警示、不可勾選；
+#   扣／回／返儲值金自動寫「儲值金」。
 # 2026-11-20
 # - 新增獨立功能「📊 檸檬人統計」：掃描班表，統計每日上午／下午／全天非檸檬保留單訂單裡的
 #   檸檬人數（未配班名單、檸檬保留單不算），產生「檸檬人待換專員進度」文字可直接複製；
@@ -2123,8 +2126,18 @@ def render_memo_system(forced_main_section=None, shared_backend_email=None, shar
         if pending:
             st.markdown("---"); step("4", "待處理清單（請勾選要回填的項目）")
             selected = []
+            # 2026-11-30 Jenny：加收／退款金流（R 欄）空白的列先警示、預設不勾，不用等匯出訂單才發現
+            flow_missing = [p for p in pending if p.get("flow_missing")]
+            if flow_missing:
+                st.error("⚠️ 以下列 R 欄付款方式空白，加收金流／退款金流不得空白，請先到清潔異動補 R 欄再重新掃描"
+                         "（扣／回／返儲值金不用填，會自動寫「儲值金」）：\n\n"
+                         + "\n".join(f"- 第 {p['sheet_row']} 列 {p['order_no']}（{p.get('status', '')}）" for p in flow_missing))
             for item in pending:
                 status = item.get("status") or ("待收款" if item["kind"] == "charge" else "待退款")
+                if item.get("flow_missing"):
+                    st.checkbox(f"⚠️ {item['order_no']}（{status}，Sheet 第 {item['sheet_row']} 列）— {item['flow_missing']}",
+                                value=False, disabled=True, key=f"co_pick_{item['sheet_row']}")
+                    continue
                 checked = st.checkbox(f"{item['order_no']}（{status}，Sheet 第 {item['sheet_row']} 列）", value=True, key=f"co_pick_{item['sheet_row']}")
                 detail = f"H 欄客戶姓名：{item.get('customer_name','')}　｜　J 欄：{item.get('j_note','')}"
                 if item.get("kind") == "refund": detail += f"　｜　Y 欄：{item.get('refund_invoice_type','')}"
