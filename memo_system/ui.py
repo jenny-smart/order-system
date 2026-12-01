@@ -3,6 +3,9 @@
 # 說明：整併進 tool-system，包成 render_memo_system() 供
 #       pages/訂單系統.py 呼叫。
 # 更新記錄：
+# 2026-12-01
+# - get_session 沿用舊連線前先確認後台仍登入；工作階段過期就自動重新登入，
+#   避免服務異動查訂單一直顯示「查無資料」。
 # 2026-11-30
 # - 服務異動階段 B：R 欄付款方式空白（加收／退款金流不得空白）的列掃描後先列出警示、不可勾選；
 #   扣／回／返儲值金自動寫「儲值金」。
@@ -446,6 +449,13 @@ def render_memo_system(forced_main_section=None, shared_backend_email=None, shar
             clear_pick_states()
             st.session_state.last_mode = current_mode
 
+    def _session_still_logged_in(session):
+        try:
+            resp = session.get(memo.PURCHASE_URL, timeout=20, allow_redirects=True)
+        except Exception:
+            return False
+        return resp.status_code == 200 and "/login" not in str(resp.url or "").lower()
+
     def get_session(ui_logger=None):
         desired_email = str(email or "").strip()
         desired_env = str(env_option or "prod").strip()
@@ -455,7 +465,13 @@ def render_memo_system(forced_main_section=None, shared_backend_email=None, shar
             st.session_state.auth_session = None
             st.session_state.is_logged_in = False
         if st.session_state.auth_session is not None:
-            return st.session_state.auth_session
+            if _session_still_logged_in(st.session_state.auth_session):
+                return st.session_state.auth_session
+            # 後台工作階段過期：舊連線查詢會被導回登入頁，看起來像「查無資料」。自動重新登入。
+            if ui_logger:
+                ui_logger("ℹ️ 後台登入已失效，自動重新登入")
+            st.session_state.auth_session = None
+            st.session_state.is_logged_in = False
         if not st.session_state.get("credentials_ready"):
             raise RuntimeError("請先在「登入」區塊輸入帳號密碼")
         session = memo.login(ui_logger=ui_logger)

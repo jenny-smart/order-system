@@ -1,9 +1,14 @@
 # ============================================================
 # 檔名：quick_order.py
-# 版本：v8.78
-# 最後更新：2026-11-18
+# 版本：v8.79
+# 最後更新：2026-12-01
 #
 # Change Log
+# v8.79
+# - 訂單轉換第一段：後台修改日期只接受新日期該時段有人力的時段，原本先改日期、
+#   改成功才勾檸檬人，新日期沒人有班就卡在「後台未改成功」。改成直接改不過時，
+#   先替檸檬人勾新日期同時段班別（人數＝原訂單人數），再改一次；仍失敗就取消
+#   本次補勾。換班後沒用到的補勾檸檬人也會取消勾班。
 # v8.78
 # - 訂單轉換有差額：只有退款才新增清潔異動；需加收（新訂單超過原訂單）不放清潔異動，
 #   由新訂單直接向客人收款。
@@ -1833,6 +1838,52 @@ def _update_order_service_date(session, base_url, order_no, new_date_s, new_peri
 
 
 
+def _change_original_date_opening_lemons(
+    session, base_url, order_no, target_date_s, period_s, person_count, phone="", allow_auto_lemon_shift=True,
+):
+    """訂單轉換第一段改日期：後台修改日期只接受新日期該時段有人力的時段。
+    先直接改；改不過且允許自動補檸檬人時，比照手動做法先替檸檬人勾新日期同時段班別
+    （人數＝原訂單人數，只用當天沒有衝突班別的檸檬人），再改一次。
+    再改仍失敗就把本次補勾的檸檬人全部取消勾班，不留在班表上。
+    回傳 (成功, 訊息, 補勾結果 dict, 本次補勾 [(id, name)])。
+    """
+    pre_shift = {"success": True, "assigned": [], "message": "新日期已有可用人力，未補勾檸檬人",
+                 "protect_other_orders": True}
+    ok, msg = _update_order_service_date(session, base_url, order_no, target_date_s, period_s, phone=phone)
+    if ok:
+        return ok, msg, pre_shift, []
+    if not allow_auto_lemon_shift:
+        pre_shift.update({"success": False, "message": "未勾選自動補檸檬人"})
+        return False, msg, pre_shift, []
+    if not period_s:
+        pre_shift.update({"success": False, "message": "無法判斷原訂單時段，未補勾檸檬人"})
+        return False, msg, pre_shift, []
+
+    try:
+        shift = ensure_lemon_cleaner_shifts(
+            session=session, base_url=base_url, service_date=target_date_s,
+            period_s=period_s, person_count=str(max(1, int(person_count or 1))),
+        ) or {}
+    except Exception as exc:
+        shift = {"success": False, "assigned": [], "message": f"補勾檸檬人失敗：{exc}"}
+    added = [(str(i), str(n)) for i, n in zip(shift.get("assigned_ids") or [], shift.get("assigned") or []) if i]
+    pre_shift = {**shift, "protect_other_orders": True}
+    if not added:
+        return False, f"{msg}；新日期補勾檸檬人沒有補到人（{shift.get('message') or '未知'}）", pre_shift, []
+
+    ok, msg2 = _update_order_service_date(session, base_url, order_no, target_date_s, period_s, phone=phone)
+    if ok:
+        return True, f"{msg2}（先補勾檸檬人：{'、'.join(n for _, n in added)}）", pre_shift, added
+
+    note = ""
+    try:
+        note = release_unused_lemon_shifts(session, base_url, target_date_s, period_s, added, order_failed=True).get("message", "")
+    except Exception as exc:
+        note = f"⚠️ 取消補勾檸檬人失敗，請手動取消：{exc}"
+    detail = f"已先補勾檸檬人 {'、'.join(n for _, n in added)} 仍改不過去：{msg2}"
+    return False, detail + (f"；{note}" if note else ""), pre_shift, []
+
+
 def assign_lemon_cleaners_to_order(session, base_url, order_no_a, service_date, period_s, person_count, allow_auto_lemon_shift=False):
     """
     原訂單A換人：
@@ -2331,11 +2382,11 @@ def convert_order_stage1_reassign_original(
         "protect_other_orders": True,
     }
 
-    date_change_ok = False
-    date_change_msg = ""
+    opened_lemons = []
     if target_date_a and target_date_a != service_date_a:
-        date_change_ok, date_change_msg = _update_order_service_date(
-            session, base_url, order_no_a, target_date_a, period_a_for_assign, phone=phone_a
+        date_change_ok, date_change_msg, pre_shift_a, opened_lemons = _change_original_date_opening_lemons(
+            session, base_url, order_no_a, target_date_a, period_a_for_assign, person_a,
+            phone=phone_a, allow_auto_lemon_shift=allow_auto_lemon_shift,
         )
     else:
         date_change_ok = True
@@ -2351,6 +2402,16 @@ def convert_order_stage1_reassign_original(
     else:
         # 日期沒改成功就不換班，避免在錯的日期勾檸檬人。
         lemon_result_a = {"success": False, "assigned": [], "message": f"原訂單日期修改失敗，未換檸檬人：{date_change_msg}"}
+    if date_change_ok and opened_lemons:
+        # 為了改日期先補勾的檸檬人，換班後仍在「未配班」的（沒用到）取消勾班。
+        try:
+            release = release_unused_lemon_shifts(
+                session, base_url, target_date_a, period_a_for_assign, opened_lemons, order_failed=False,
+            )
+            if release.get("message"):
+                lemon_result_a["lemon_release"] = release["message"]
+        except Exception as exc:
+            lemon_result_a["lemon_release"] = f"⚠️ 取消未用檸檬人勾班失敗：{exc}"
     lemon_result_a["date_change_ok"] = date_change_ok
     lemon_result_a["date_change_msg"] = date_change_msg
     lemon_result_a["new_service_date"] = target_date_a

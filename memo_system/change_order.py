@@ -1,11 +1,14 @@
 # ============================================================
 # 檔名：change_order.py
-# 版本：v3.10
+# 版本：v3.11
 # 模組：清潔異動模組：車馬費 / 異動服務收款 / 異動服務退款
 # 建立日期：2026-06-22
-# 最後更新：2026-11-30
+# 最後更新：2026-12-01
 #
 # Change Log
+# v3.11（2026-12-01）
+# - 查訂單／查會員餘額被後台導回登入頁時，直接報「後台登入已失效」，
+#   不再顯示成「查無資料」或 JSON 解析錯誤（Expecting value: line 1 column 1）。
 # v3.10（2026-11-30）
 # - 回寫系統（階段 B）加收金流／退款金流不得空白（同 tool-system #518）：
 #   扣／回／返儲值金類一律填「儲值金」；其他取 R 欄，R 空白就不回寫該列並提示（其他列照常）。
@@ -611,6 +614,17 @@ def lookup_phone_by_member_keyword(keyword: str, session: requests.Session, log=
     return ""
 
 
+class BackendLoginExpired(RuntimeError):
+    """後台把請求導回登入頁：登入已失效，不能當成「查無資料」。"""
+
+
+def _raise_if_login_page(resp):
+    url = str(getattr(resp, "url", "") or "").lower()
+    if "/login" in url:
+        raise BackendLoginExpired("後台登入已失效（被導回登入頁），請重新整理頁面重新登入後再查詢")
+    return resp
+
+
 def _parse_order_row(row) -> dict:
     """ 解析 /purchase 查詢結果頁裡的單一筆 <tr>，回傳訂單基本資料 dict（找不到訂單編號則回傳 None） """
     checkbox = row.select_one('input[name="purchase_id[]"]')
@@ -728,6 +742,7 @@ def fetch_order_basic(keyword: str, session: requests.Session, ui_logger=None, b
 
     resp = session.get(f"{BASE_URL}/purchase", params=params, timeout=20)
     resp.raise_for_status()
+    _raise_if_login_page(resp)
     soup = BeautifulSoup(resp.text, "html.parser")
 
     row = soup.select_one("table tbody tr")
@@ -793,6 +808,7 @@ def fetch_upcoming_paid_orders_by_phone(phone: str, session: requests.Session, u
     for page in range(1, PHONE_LOOKUP_MAX_PAGES + 1):
         resp = session.get(f"{BASE_URL}/purchase", params={"phone": phone, "page": str(page)}, timeout=20)
         resp.raise_for_status()
+        _raise_if_login_page(resp)
         soup = BeautifulSoup(resp.text, "html.parser")
         rows = soup.select("table tbody tr")
         new_count = 0
@@ -1058,6 +1074,7 @@ def fetch_member_balance(phone, session):
     from service_pricing import account_balance
     response = session.get(f'{BASE_URL}/booking/single', timeout=20)
     response.raise_for_status()
+    _raise_if_login_page(response)
     token_tag = BeautifulSoup(response.text, 'html.parser').select_one('input[name="_token"]')
     if not token_tag:
         raise ValueError('會員餘額查詢登入失效，請重新登入')
@@ -1065,6 +1082,7 @@ def fetch_member_balance(phone, session):
         '_token': token_tag.get('value', ''), 'phone': phone, 'clean_type_id': '1',
     }, timeout=20)
     response.raise_for_status()
+    _raise_if_login_page(response)
     payload = response.json()
     if payload.get('return_code') != '0000':
         raise ValueError('會員餘額查詢失敗')
