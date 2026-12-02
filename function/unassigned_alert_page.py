@@ -2,6 +2,8 @@
 """未配班提醒頁（功能選單「未配班提醒」）＋全域提醒（ordersapp 每頁都會呼叫 render_watcher）。
 
 變更紀錄
+- 2026-12-02：日期區間改成一列一個日期區間選擇器（＋新增／刪除）；讀後台顯示進度條；
+  提醒內容不再重複列一長串文字，表格字放大；保留單人力一起列入、合計 ≥ 提醒人數就提醒。
 - 2026-12-02：視窗、狀態列、桌面通知同時顯示日期與人數（例「01/23(六) 上午 2人」）。
 - 2026-12-02：新增（Jenny）。每 30 分鐘讀後台班表，設定的日期區間（可多個）內某時段未配班正式專員
   ≥ 提醒人數（預設 2）就跳視窗；瀏覽器允許的話也發桌面通知。邏輯在 shared/unassigned_alert.py。
@@ -10,11 +12,11 @@
 """
 from __future__ import annotations
 
+import html
 import json
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
 
@@ -64,16 +66,21 @@ def _settings(refresh: bool = False) -> dict:
 # 檢查＋跳窗
 # ---------------------------------------------------------------------------
 def _run_check(env: str, email: str, password: str, now: datetime) -> list:
+    """讀後台時顯示進度條，讀完就收掉。"""
     settings = _settings(refresh=True)
     st.session_state[_LAST] = now
+    bar = st.progress(0.0, text="準備檢查…")
     try:
-        rows = ua.check(env, email.strip(), password.strip(), settings["ranges"], settings["threshold"], now.date())
+        rows = ua.check(env, email.strip(), password.strip(), settings["ranges"], settings["threshold"], now.date(),
+                        progress=lambda f, t: bar.progress(min(1.0, max(0.0, f)), text=f"🔔 未配班提醒：{t}"))
         st.session_state[_RESULT] = rows
         st.session_state.pop(_ERROR, None)
         return rows
     except Exception as exc:
         st.session_state[_ERROR] = f"檢查失敗：{type(exc).__name__}: {exc}"
         return []
+    finally:
+        bar.empty()
 
 
 def _browser_notify(rows: list, stamp: str) -> None:
@@ -90,16 +97,43 @@ def _browser_notify(rows: list, stamp: str) -> None:
     </script>""", 1)
 
 
-def _table(rows: list) -> pd.DataFrame:
-    """日期加星期，其餘欄位照舊。"""
-    return pd.DataFrame([{**r, "日期": ua.label(r).split(" ")[0]} for r in rows])
+_TABLE_CSS = """<style>
+.ua-table{width:100%;border-collapse:collapse;font-size:17px;line-height:1.5}
+.ua-table th{background:#FFF3C4;text-align:left;padding:8px 10px;border-bottom:2px solid #F5C518;white-space:nowrap}
+.ua-table td{padding:8px 10px;border-bottom:1px solid #E5E5EA;vertical-align:top}
+.ua-table tr:nth-child(even) td{background:#FFFDF5}
+.ua-table td.num{text-align:center;white-space:nowrap}
+.ua-table td.total{font-weight:700;font-size:19px;color:#B45309}
+.ua-table td.day{white-space:nowrap;font-weight:700}
+</style>"""
+
+
+def table_html(rows: list) -> str:
+    """字大一點的表格：日期（星期）／時段／合計／未配班／保留單／名單。"""
+    def esc(v) -> str:
+        return html.escape(str(v if v is not None else ""))
+
+    head = "".join(f"<th>{h}</th>" for h in ("日期", "時段", "合計", "未配班", "保留單", "未配班專員", "保留單專員"))
+    body = "".join(
+        "<tr>"
+        f"<td class='day'>{esc(ua.day_label(r['日期']))}</td><td class='num'>{esc(r['時段'])}</td>"
+        f"<td class='num total'>{esc(r['人數'])}</td><td class='num'>{esc(r.get('未配班', r['人數']))}</td>"
+        f"<td class='num'>{esc(r.get('保留單', 0))}</td>"
+        f"<td>{esc(r.get('未配班專員', '')) or '—'}</td><td>{esc(r.get('保留單專員', '')) or '—'}</td>"
+        "</tr>" for r in rows)
+    return f"{_TABLE_CSS}<table class='ua-table'><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>"
+
+
+def _headline(rows: list, threshold: int) -> str:
+    return f"有 **{len(rows)}** 個時段未配班＋保留單 ≥ {threshold} 人（不算檸檬人）"
 
 
 def _show_dialog(rows: list, threshold: int) -> None:
     @st.dialog("🔔 未配班提醒", width="large")
     def _dlg():
-        st.warning(f"未配班 ≥ {threshold} 人（不算檸檬人）：\n\n" + "\n".join(f"- **{ua.label(r)}**" for r in rows))
-        st.dataframe(_table(rows), hide_index=True, width="stretch")
+        st.warning(_headline(rows, threshold))
+        st.markdown(table_html(rows), unsafe_allow_html=True)
+        st.write("")
         if st.button("我知道了", key="ua_ack", width="stretch"):
             st.rerun()
 
@@ -143,30 +177,67 @@ def render_watcher(backend_email: str, backend_password: str, env: str) -> None:
 # ---------------------------------------------------------------------------
 # 設定頁
 # ---------------------------------------------------------------------------
-def _ranges_frame(ranges) -> pd.DataFrame:
-    # 沒有區間時空表要給日期型別，不然 DateColumn 會報 float 不相容
-    return pd.DataFrame({"開始日": pd.to_datetime([s for s, _e in ranges]),
-                         "結束日": pd.to_datetime([e for _s, e in ranges])})
+def _range_rows(settings: dict) -> list:
+    """頁面上正在編輯的區間（每列有自己的 id，刪除時其他列的日期不會跑掉）。"""
+    if "ua_rows" not in st.session_state:
+        st.session_state.ua_rows = [{"id": i, "start": date.fromisoformat(s), "end": date.fromisoformat(e)}
+                                    for i, (s, e) in enumerate(settings["ranges"])]
+        st.session_state.ua_next_id = len(st.session_state.ua_rows)
+    return st.session_state.ua_rows
+
+
+def _picked(value, row: dict) -> tuple:
+    """date_input 區間：只點了開始日時當成單日。"""
+    if isinstance(value, (list, tuple)):
+        if len(value) >= 2 and value[0] and value[1]:
+            return value[0], value[1]
+        if len(value) == 1 and value[0]:
+            return value[0], value[0]
+        return row["start"], row["end"]
+    return (value, value) if value else (row["start"], row["end"])
+
+
+def _render_ranges(settings: dict) -> list:
+    rows = _range_rows(settings)
+    today = date.today()
+    picked = []
+    for n, row in enumerate(rows, start=1):
+        c1, c2 = st.columns([6, 1], vertical_alignment="bottom")
+        with c1:
+            value = st.date_input(f"區間 {n}（點開始日，再點結束日）", value=(row["start"], row["end"]),
+                                  format="YYYY/MM/DD", key=f"ua_rng_{row['id']}")
+        s, e = _picked(value, row)
+        row["start"], row["end"] = min(s, e), max(s, e)
+        with c2:
+            if st.button("🗑️ 刪除", key=f"ua_del_{row['id']}", width="stretch"):
+                st.session_state.ua_rows = [r for r in rows if r["id"] != row["id"]]
+                st.rerun()
+        days = (row["end"] - row["start"]).days + 1
+        st.caption(f"　{ua.day_label(row['start'].isoformat())}～{ua.day_label(row['end'].isoformat())}，共 {days} 天"
+                   + ("（已過，不會檢查）" if row["end"] < today else ""))
+        picked.append((row["start"], row["end"]))
+    if not rows:
+        st.info("還沒有日期區間，按下方「＋ 新增區間」。")
+    if st.button("＋ 新增區間", key="ua_add"):
+        start = max([today] + [r["end"] for r in rows]) + timedelta(days=1)
+        rows.append({"id": st.session_state.ua_next_id, "start": start, "end": start + timedelta(days=13)})
+        st.session_state.ua_next_id += 1
+        st.rerun()
+    return picked
 
 
 def render(backend_email: str, backend_password: str, env: str) -> None:
     st.markdown("### 🔔 未配班提醒")
-    st.caption(f"每 {ua.CHECK_MINUTES} 分鐘讀後台班表灰底「未配班」名單（不算檸檬人、晚上時段），"
-               "下面日期區間內同一天同一時段（上午／下午／全天）未配班 ≥ 提醒人數就跳視窗。只讀取、不修改後台。")
+    st.caption(f"每 {ua.CHECK_MINUTES} 分鐘讀後台班表灰底「未配班」名單與系統保留單（不算檸檬人、晚上時段、代客保留），"
+               "日期區間內同一天同一時段（上午／下午／全天）未配班＋保留單 ≥ 提醒人數就跳視窗。只讀取、不修改後台。")
     settings = _settings()
 
     st.markdown("**① 提醒設定**（存主控表「參數設定」，大家共用）")
-    edited = st.data_editor(
-        _ranges_frame(settings["ranges"]), num_rows="dynamic", hide_index=True, key="ua_ranges_editor",
-        column_config={"開始日": st.column_config.DateColumn("開始日", format="YYYY/MM/DD"),
-                       "結束日": st.column_config.DateColumn("結束日", format="YYYY/MM/DD")},
-    )
-    threshold = st.number_input("提醒人數（同一時段未配班 ≥ 幾人）", min_value=1, max_value=20,
+    picked = _render_ranges(settings)
+    threshold = st.number_input("提醒人數（同一時段未配班＋保留單 ≥ 幾人）", min_value=1, max_value=20,
                                 value=int(settings["threshold"]), step=1, key="ua_threshold")
-    if st.button("儲存設定", key="ua_save"):
-        ranges = ua.clean_ranges(
-            (pd.Timestamp(r["開始日"]).date(), pd.Timestamp(r["結束日"]).date()) for _i, r in edited.iterrows()
-            if pd.notna(r["開始日"]) and pd.notna(r["結束日"]))
+    if st.button("💾 儲存設定", key="ua_save", type="primary"):
+        ranges = ua.clean_ranges(picked)
         try:
             ua.save_settings(ranges, int(threshold))
             st.session_state[_SETTINGS] = {"ranges": ranges, "threshold": int(threshold)}
@@ -175,8 +246,6 @@ def render(backend_email: str, backend_password: str, env: str) -> None:
                        + f"；≥ {int(threshold)} 人提醒")
         except Exception as exc:
             st.error(f"儲存失敗：{exc}")
-    if not settings["ranges"]:
-        st.info("還沒有日期區間：上表按「＋」新增，再按「儲存設定」。")
 
     st.markdown("**② 在這個瀏覽器開啟提醒**")
     on = st.toggle(f"開啟（每 {ua.CHECK_MINUTES} 分鐘檢查）", value=is_on(), key="ua_toggle")
@@ -205,12 +274,11 @@ def render(backend_email: str, backend_password: str, env: str) -> None:
         if not (backend_email.strip() and backend_password.strip()):
             st.warning("請先在上方填後台帳號密碼。")
         else:
-            with st.spinner("讀取後台班表中…"):
-                rows = _run_check(env, backend_email, backend_password, datetime.now(TZ))
+            rows = _run_check(env, backend_email, backend_password, datetime.now(TZ))
             if st.session_state.get(_ERROR):
                 st.error(st.session_state[_ERROR])
             elif rows:
-                st.warning(f"未配班 ≥ {_settings()['threshold']} 人：" + ua.summary_text(rows))
-                st.dataframe(_table(rows), hide_index=True, width="stretch")
+                st.warning(_headline(rows, _settings()["threshold"]))
+                st.markdown(table_html(rows), unsafe_allow_html=True)
             else:
                 st.success("設定的日期區間內，沒有時段達到提醒人數。")
