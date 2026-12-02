@@ -1,9 +1,12 @@
 # ============================================================
 # 檔名：ordersapp.py
-# 版本：v8.97
+# 版本：v8.98
 # 模組：服務訂單系統主畫面／統一功能選單
 # 最後更新：2026-12-02
 #
+# v8.98
+# - 新增功能「未配班提醒」（function/unassigned_alert_page.py），放在 B 類「未配班檢查」下方：
+#   每 30 分鐘檢查設定的日期區間（可多個），同一時段未配班 ≥ 2 人（可改）就跳視窗；開啟後每頁都會檢查。
 # v8.97
 # - 新增獨立功能「近日期訂單檢查」（function/close_date_check_page.py），放在 D 類「金額期間檢查」下方：
 #   今天以後同電話的訂單服務日期相差 ≤ 門檻天數（預設 6）、且至少一筆非代客預訂 → 列出，抓重複下單。
@@ -114,7 +117,7 @@ import threading as _threading
 import time as _time
 
 _IMPORT_LOCK = _sys.__dict__.setdefault("_ordersapp_import_lock", _threading.RLock())
-_PAGE_MODULES = ('function.ui_common', 'function.consistency_check', 'function.calendar_check', 'function.cleaner_next_day_reminder', 'function.weekend_reminder_page', 'function.no_line_link_search', 'function.line_compare_page', 'function.price_period_check_page', 'function.close_date_check_page', 'function.customer_memo_query', 'function.bonus_note', 'function.cleaning_pattern_ui', 'function.main_sub_order_ui', 'function.order_creation', 'function.line_notice_generator', 'function.completed_booking_notice', 'function.next_appointment_list', 'function.rating_complaint_page', 'function.rating_booking_order_page', 'function.sheet_link_tool', 'function.next_service_time_updater', 'function.member_preferences', 'function.member_phone_lookup', 'function.batch_booking_optimized', 'function.cloud_batch_booking', 'function.reserve_menu', 'function.lemon_staff_replacement', 'function.unassigned_staff_page')
+_PAGE_MODULES = ('function.ui_common', 'function.consistency_check', 'function.calendar_check', 'function.cleaner_next_day_reminder', 'function.weekend_reminder_page', 'function.no_line_link_search', 'function.line_compare_page', 'function.price_period_check_page', 'function.close_date_check_page', 'function.customer_memo_query', 'function.bonus_note', 'function.cleaning_pattern_ui', 'function.main_sub_order_ui', 'function.order_creation', 'function.line_notice_generator', 'function.completed_booking_notice', 'function.next_appointment_list', 'function.rating_complaint_page', 'function.rating_booking_order_page', 'function.sheet_link_tool', 'function.next_service_time_updater', 'function.member_preferences', 'function.member_phone_lookup', 'function.batch_booking_optimized', 'function.cloud_batch_booking', 'function.reserve_menu', 'function.lemon_staff_replacement', 'function.unassigned_staff_page', 'function.unassigned_alert_page')
 
 
 def _load_modules():
@@ -213,6 +216,7 @@ from function import cloud_batch_booking as _cloud_batch_booking_page
 from function import reserve_menu as _reserve_menu_page
 from function import lemon_staff_replacement as _lemon_staff_replacement_page
 from function import unassigned_staff_page as _unassigned_staff_page
+from function import unassigned_alert_page as _unassigned_alert_page
 from function.memo_router import render as _render_memo
 
 try:
@@ -274,6 +278,9 @@ with col_env:
     env_label = st.selectbox("環境", ["prod（正式機 backend）", "dev（測試機 backend-dev）"], index=0)
     env = "dev" if env_label.startswith("dev") else "prod"
 
+# 未配班提醒（開啟時每頁都會檢查；設定在功能選單「未配班提醒」）
+_unassigned_alert_page.render_watcher(backend_email, backend_password, env)
+
 st.markdown("<hr>", unsafe_allow_html=True)
 
 # 服務金額設定（比照 orders-system：登入區下方、功能選單上方）
@@ -301,6 +308,7 @@ FUNCTION_OPTIONS = [
     ("檸檬人換正式專員：搜尋含檸檬人占位的訂單，依交通與配班規範推薦正式專員。", "orders", "檸檬人換正式專員"),
     ("檸檬人統計：依月份或日期區間，統計每日上午／下午／全天訂單裡待換專員的檸檬人數（不含檸檬保留單），產生進度文字。", "memo", "檸檬人統計"),
     ("未配班檢查：① 有未配班就成立檸檬保留單（同時段合成一張、時數取最短）；② 未來 2 週只剩 1 位未配班的時段記到獨立行事曆。", "orders", "未配班檢查"),
+    ("未配班提醒：每 30 分鐘檢查設定的日期區間（可多個），同一時段未配班 ≥ 2 人（可改）就跳視窗提醒。", "orders", "未配班提醒"),
     ("颱風假訂單移轉／比對：颱風假（可連放多天）訂單依時段逐筆用「修改日期」移到指定日期區間，時段不變；並可比對移轉後訂單目前日期，找出又被改過的訂單。", "orders", "颱風假訂單移轉"),
     ("訂單班表記錄與返回：先記錄執行日期區間的訂單班表（日期／時段／專員），人員或日期被調整後可返回記錄的班表，執行前後都可複製名單。", "orders", "訂單班表記錄與返回"),
     ("評估文字工具：貼入評估內容，自動產生含時數／移除時數兩種版本文字。", "memo", "評估文字工具"),
@@ -437,6 +445,10 @@ if mode == "訂單班表記錄與返回":
 
 if mode == "未配班檢查":
     _unassigned_staff_page.render(backend_email, backend_password, env)
+    st.stop()
+
+if mode == "未配班提醒":
+    _unassigned_alert_page.render(backend_email, backend_password, env)
     st.stop()
 
 if mode == "檸檬人換正式專員":
