@@ -1382,6 +1382,18 @@ def render_memo_system(forced_main_section=None, shared_backend_email=None, shar
             ]
         return merged
 
+    def atm_year_selectbox(key: str, allow_auto: bool):
+        """1 月才出現：12 月的入帳、待對帳列在前一年度 ATM 檔（salary-system 202612-2 從那裡搬 ATM）。
+        回傳 None＝自動（留空列號時依入帳日期跨年度處理；有列號時用今年）。"""
+        years = atm.january_years()
+        if len(years) < 2:
+            return None
+        options = (["自動（依入帳日期）"] if allow_auto else []) + [str(y) for y in years]
+        choice = st.selectbox("ATM 檔案年度（銀行入帳在哪一年就選哪一年）", options, key=key,
+                              index=0 if allow_auto else len(options) - 1,
+                              help="12 月的入帳要寫在前一年度檔，salary-system 12 月下半月期別才搬得到。")
+        return None if choice.startswith("自動") else int(choice)
+
     def render_atm_auto_match_mode():
         step("4", "配對銀行明細")
         st.markdown('<div class="info-strip"><b>配對依據</b><ul><li>金額 + 末碼</li><li>金額 + 姓名</li><li>金額 + 公司名稱（F 欄像公司時比對訂單發票抬頭）</li><li>金額 + M 欄付款時間（與 B 欄入帳時間相差 ±5 分鐘內 → 已配對；M 只有日期 → 需確認）</li><li>金額 + 備註或時間</li><li>一筆收入可配對 2～5 筆訂單加總；須有末碼/姓名依據且組合唯一</li></ul></div>', unsafe_allow_html=True)
@@ -1390,6 +1402,9 @@ def render_memo_system(forced_main_section=None, shared_backend_email=None, shar
         c1, c2 = st.columns([1, 3])
         with c1: region = region_selectbox("地區", "atm_match_region", email)
         with c2: row_spec = st.text_input("指定銀行列號（選填）", placeholder="留空＝自動處理近 3 個上班日（連假不算）A:F 有資料、H:O 空白的列；例如：762-764,767-771")
+        match_year = atm_year_selectbox("atm_match_year", allow_auto=True)
+        if match_year is None and row_spec.strip() and len(atm.january_years()) > 1:
+            st.caption(f"有指定列號、年度選「自動」時，列號指的是 {atm.january_years()[-1]} 年度檔；12 月的入帳請選前一年度。")
         st.caption("N/O 沿用下方待配對列（待付款＝清潔／服務費用；清潔異動＝清潔／異動費或工具組）。沒有訂單：2000＝清潔／新訓費；支出（D 欄）先找清潔異動同日同金額退款＝清潔／退款；其他留給人工確認。")
         c3, c4 = st.columns(2)
         with c3: allow_review_prefill = st.checkbox("允許需確認候選預填", value=True, key="atm_match_allow_review_prefill")
@@ -1404,18 +1419,21 @@ def render_memo_system(forced_main_section=None, shared_backend_email=None, shar
             try:
                 if row_spec.strip():
                     wanted = set(memo.parse_row_spec(row_spec.strip()))
-                    all_rows = memo.with_retry(atm.get_atm_worksheet(region).get_all_values)
+                    with atm.sheet_year(match_year):
+                        all_rows = memo.with_retry(atm.get_atm_worksheet(region).get_all_values)
                     preview = [{"列號": r, "日期": memo.safe_cell(all_rows[r - 1], 1), "入帳時間": memo.safe_cell(all_rows[r - 1], 2),
                                 "摘要": memo.safe_cell(all_rows[r - 1], 3), "收入": memo.safe_cell(all_rows[r - 1], 5),
                                 "備註": memo.safe_cell(all_rows[r - 1], 6)} for r in sorted(wanted) if r <= len(all_rows)]
                 else:
-                    preview = atm.preview_recent_unmatched_bank_rows(region)
-                st.session_state.atm_match_preview = {"region": region, "row_spec": row_spec.strip(), "rows": preview}
+                    with atm.sheet_year(match_year):
+                        preview = atm.preview_recent_unmatched_bank_rows(region)
+                st.session_state.atm_match_preview = {"region": region, "row_spec": row_spec.strip(), "rows": preview,
+                                                      "year": match_year}
             except Exception as e:
                 st.error(f"盤點失敗：{e}")
         preview = st.session_state.get("atm_match_preview")
-        if preview and (preview["region"], preview["row_spec"]) != (region, row_spec.strip()):
-            preview = None  # 地區或列號改了，要重新盤點
+        if preview and (preview["region"], preview["row_spec"], preview.get("year")) != (region, row_spec.strip(), match_year):
+            preview = None  # 地區、列號或年度改了，要重新盤點
         if preview is not None:
             if preview["rows"]:
                 st.markdown(f"**將處理 {len(preview['rows'])} 列：** " + "、".join(str(r["列號"]) for r in preview["rows"]))
@@ -1424,10 +1442,15 @@ def render_memo_system(forced_main_section=None, shared_backend_email=None, shar
                 st.info("沒有要處理的列（近 3 個上班日 A:F 有資料、H:O 空白的列為 0）。")
 
         execute_btn = st.button("🚀 ② 配對＋③ 更新系統對帳" if with_reconcile else "🚀 配對銀行明細", use_container_width=True, disabled=not st.session_state.credentials_ready)
+        # 要跑的（年度, 列號）：盤點過就只跑盤點確認的列；跨年時盤點結果有「年度」欄，依年度分開跑
+        runs = [(match_year, row_spec.strip())]
         if preview is not None and not row_spec.strip():
             # 執行盤點時確認過的那幾列，避免盤點後新進的列沒看過就被處理
-            row_spec = ",".join(str(r["列號"]) for r in preview["rows"])
-            if execute_btn and not row_spec:
+            by_year = {}
+            for r in preview["rows"]:
+                by_year.setdefault(r.get("年度", match_year), []).append(str(r["列號"]))
+            runs = [(y, ",".join(rows)) for y, rows in by_year.items()]
+            if execute_btn and not runs:
                 st.info("盤點結果沒有要處理的列。"); execute_btn = False
 
         with st.expander("執行 LOG", expanded=True):
@@ -1448,14 +1471,20 @@ def render_memo_system(forced_main_section=None, shared_backend_email=None, shar
                 st.session_state.logs = []; st.session_state.atm_match_result = None
                 atm_match_ui_log(f"===== 開始配對銀行明細（{region}）=====")
                 with st.spinner("配對中，請稍候…"):
-                    if with_reconcile:
-                        session = get_session(ui_logger=atm_match_ui_log)
-                        both = atm.match_and_reconcile(region, session=session, row_spec=row_spec.strip(), overwrite_existing=overwrite_existing, allow_review_prefill=allow_review_prefill, ui_logger=atm_match_ui_log)
-                        result = _merge_match_reconcile_result(both)
-                    else:
-                        # 帶後台 session：F 欄像公司名稱時要查訂單發票抬頭
-                        session = get_session(ui_logger=atm_match_ui_log)
-                        result = atm.auto_match_bank_rows(region=region, row_spec=row_spec.strip(), overwrite_existing=overwrite_existing, allow_review_prefill=allow_review_prefill, ui_logger=atm_match_ui_log, session=session)
+                    # 帶後台 session：F 欄像公司名稱時要查訂單發票抬頭
+                    session = get_session(ui_logger=atm_match_ui_log)
+                    parts = []
+                    for run_year, run_rows in runs:
+                        if run_year and len(runs) > 1:
+                            atm_match_ui_log(f"----- {region} {run_year} 年度 ATM 檔 -----")
+                        with atm.sheet_year(run_year):
+                            if with_reconcile:
+                                both = atm.match_and_reconcile(region, session=session, row_spec=run_rows, overwrite_existing=overwrite_existing, allow_review_prefill=allow_review_prefill, ui_logger=atm_match_ui_log)
+                                part = _merge_match_reconcile_result(both)
+                            else:
+                                part = atm.auto_match_bank_rows(region=region, row_spec=run_rows, overwrite_existing=overwrite_existing, allow_review_prefill=allow_review_prefill, ui_logger=atm_match_ui_log, session=session)
+                        parts.append(atm._tag_year(part, run_year) if run_year and len(runs) > 1 else part)
+                    result = atm.merge_results(parts) if len(parts) > 1 else parts[0]
                 atm_match_ui_log("===== 配對銀行明細完成 =====")
                 st.session_state.atm_match_result = result
                 render_atm_result(result, result_container_local)
@@ -1470,6 +1499,7 @@ def render_memo_system(forced_main_section=None, shared_backend_email=None, shar
         c1, c2 = st.columns([1, 3])
         with c1: region = region_selectbox("地區", "atm_reconcile_region", email)
         with c2: row_spec = st.text_input("列號", placeholder="支援：單列 2、逗號分隔 2,3,5、區間 2,3,5-7")
+        reconcile_year = atm_year_selectbox("atm_reconcile_year", allow_auto=False)
         c3, c4, c5 = st.columns(3)
         with c3: do_mark_paid = st.checkbox("按已付款", value=True)
         with c4: do_issue_invoice = st.checkbox("開立發票", value=True)
@@ -1497,7 +1527,8 @@ def render_memo_system(forced_main_section=None, shared_backend_email=None, shar
                     raise ValueError("請至少勾選一項要執行的動作")
                 with st.spinner("執行中，請稍候…"):
                     session = get_session(ui_logger=atm_ui_log)
-                    result = atm.process_atm_rows(region=region, row_spec=row_spec, do_mark_paid=do_mark_paid, do_issue_invoice=do_issue_invoice, do_send_mail=do_send_mail, ui_logger=atm_ui_log, session=session)
+                    with atm.sheet_year(reconcile_year):
+                        result = atm.process_atm_rows(region=region, row_spec=row_spec, do_mark_paid=do_mark_paid, do_issue_invoice=do_issue_invoice, do_send_mail=do_send_mail, ui_logger=atm_ui_log, session=session)
                 atm_ui_log("===== 執行完成 =====")
                 st.session_state.atm_result = result
                 render_atm_result(result, atm_result_container)

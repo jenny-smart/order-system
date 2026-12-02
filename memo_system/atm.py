@@ -62,6 +62,8 @@ ATM 對帳自動化模組
   M 欄格式（保留原本的日期時間格式）；配對時 M 欄改讀實際值，日期序號轉成
   「YYYY/MM/DD HH:MM:SS」文字再比對／寫入，不會因只顯示日期而丟掉時間。
 """
+import contextlib
+import contextvars
 import json
 import os
 import re
@@ -302,14 +304,89 @@ def _atm_root_rule(region: str):
     return ("名冊薪資", 1) if region in ("桃園", "新竹") else ("內勤工作表單", 0)
 
 
+# -----------------------------------------------------------------------------
+# ATM 檔年度（2026-12-02 Jenny）：銀行入帳屬於哪一年就用哪一年的 ATM 檔。
+# 1 月對帳 12 月的入帳，要和原本一樣寫在前一年度檔（salary-system 202612-2「⑨ 搬運ATM」
+# 依期別讀前一年度內勤工作表單的 ATM 分頁、以 A 欄入帳日期篩選）。
+#   · 沒指定年度：用今天的年度（新增待付款、清潔異動待收款／待退款都進當年度檔）
+#   · ② 配對／②＋③ 沒指定列號：近 3 個上班日跨年時，前一年度檔、當年度檔各跑一次
+#   · 指定列號：列號屬於哪個檔由 sheet_year() 指定（介面 1 月會出現「ATM 檔案年度」）
+# -----------------------------------------------------------------------------
+_SHEET_YEAR: "contextvars.ContextVar[Optional[int]]" = contextvars.ContextVar("atm_sheet_year", default=None)
+
+
+@contextlib.contextmanager
+def sheet_year(year: Optional[int]):
+    """在這個區塊內 get_atm_worksheet() 改用 year 年度的 ATM 檔（None＝今天的年度）。"""
+    token = _SHEET_YEAR.set(int(year) if year else None)
+    try:
+        yield
+    finally:
+        _SHEET_YEAR.reset(token)
+
+
+def current_sheet_year() -> Optional[int]:
+    return _SHEET_YEAR.get()
+
+
+def bank_window_years(today: Optional[_date] = None) -> List[int]:
+    """近 3 個上班日（② 留空列號的範圍）涵蓋的年度；跨年時回傳 [前一年, 今年]。"""
+    today = today or today_tw()
+    return sorted({recent_workdays_start(today).year, today.year})
+
+
+def january_years(today: Optional[_date] = None) -> List[int]:
+    """1 月：前一年度、當年度兩個檔都要顧（12 月的入帳、待對帳列還在前一年度檔）；其他月份只有當年度。"""
+    today = today or today_tw()
+    return [today.year - 1, today.year] if today.month == 1 else [today.year]
+
+
+def _run_years(today: Optional[_date] = None, row_spec: str = "") -> List[Optional[int]]:
+    """要跑哪些年度檔：已用 sheet_year() 指定或有列號 → 只跑一次（None＝沿用指定／今年）。"""
+    if current_sheet_year() is not None or str(row_spec or "").strip():
+        return [None]
+    years = bank_window_years(today)
+    return [None] if years == [(today or today_tw()).year] else years
+
+
+def merge_results(items: List[Dict]) -> Dict:
+    """多個年度檔的結果合併：數字相加、清單串接、字典遞迴合併。"""
+    merged: Dict = {}
+    for item in items:
+        for key, value in (item or {}).items():
+            if key not in merged:
+                merged[key] = list(value) if isinstance(value, list) else (
+                    merge_results([value]) if isinstance(value, dict) else value)
+            elif isinstance(value, bool) or not isinstance(value, (int, float, list, dict)):
+                merged[key] = value if value not in (None, "") else merged[key]
+            elif isinstance(value, list):
+                merged[key] = list(merged[key]) + list(value)
+            elif isinstance(value, dict):
+                merged[key] = merge_results([merged[key], value])
+            else:
+                merged[key] = merged[key] + value
+    return merged
+
+
+def _tag_year(result: Dict, year: int) -> Dict:
+    """跨年度合併前，在人工處理表與錯誤訊息標上是哪一年的檔（列號才不會混淆）。"""
+    for review in result.get("review") or []:
+        review["年度"] = year
+    result["errors"] = [f"{year} 年度檔：{e}" for e in result.get("errors") or []]
+    return result
+
+
 def _atm_sheet_config(region: str) -> Dict:
-    """ATM 一律依年度根目錄找當年度檔（不讀 secrets 的試算表 ID／GID）。"""
+    """ATM 一律依年度根目錄找檔（不讀 secrets 的試算表 ID／GID）；年度見 sheet_year()。"""
     if region not in REGION_SECRET_PREFIX:
         raise ValueError(f"未知地區「{region}」，目前支援：{list(REGION_SECRET_PREFIX.keys())}")
     from year_roots import root_file_id
 
     category, index = _atm_root_rule(region)
-    spreadsheet_id = root_file_id(category, region, file_index=index)
+    kwargs = {"file_index": index}
+    if current_sheet_year():
+        kwargs["year"] = current_sheet_year()
+    spreadsheet_id = root_file_id(category, region, **kwargs)
     return {"spreadsheet_id": spreadsheet_id, "gid": None, "worksheet_title": ATM_WORKSHEET_TITLE}
 
 
@@ -1381,7 +1458,18 @@ def _trainee_name(note: str) -> str:
 
 
 def preview_recent_unmatched_bank_rows(region: str, today: Optional[_date] = None) -> List[Dict]:
-    """盤點：列出 ② 留空列號時會處理的列，給介面先確認。"""
+    """盤點：列出 ② 留空列號時會處理的列，給介面先確認。跨年時兩個年度檔都列，「年度」欄標是哪個檔。"""
+    years = _run_years(today)
+    if years != [None]:
+        out: List[Dict] = []
+        for year in years:
+            with sheet_year(year):
+                out += [{"年度": year, **r} for r in _preview_recent_one(region, today)]
+        return out
+    return _preview_recent_one(region, today)
+
+
+def _preview_recent_one(region: str, today: Optional[_date] = None) -> List[Dict]:
     rows = memo.with_retry(get_atm_worksheet(region).get_all_values)
     return [{
         "列號": idx,
@@ -1414,7 +1502,34 @@ def auto_match_bank_rows(
     session=None,
 ) -> Dict:
     """row_spec 留空：只處理近 3 個上班日 A:F 有資料但 H:O 空白的列（不再掃全部列）。
+    近 3 個上班日跨年時，前一年度檔、當年度檔各配對一次（入帳屬於哪一年就寫在哪一年的檔）。
     有 session 時，F 欄像公司名稱會到後台查同金額訂單的發票抬頭比對。"""
+    kwargs = dict(region=region, row_spec=row_spec, overwrite_existing=overwrite_existing,
+                  default_service_type=default_service_type, default_fee_type=default_fee_type,
+                  allow_review_prefill=allow_review_prefill, ui_logger=ui_logger, today=today, session=session)
+    years = _run_years(today, row_spec)
+    if years == [None]:
+        return _auto_match_bank_rows_one(**kwargs)
+    log = make_logger(ui_logger)
+    results = []
+    for year in years:
+        log(f"----- {region} {year} 年度 ATM 檔 -----")
+        with sheet_year(year):
+            results.append(_tag_year(_auto_match_bank_rows_one(**kwargs), year))
+    return merge_results(results)
+
+
+def _auto_match_bank_rows_one(
+    region: str,
+    row_spec: str = "",
+    overwrite_existing: bool = False,
+    default_service_type: str = "",
+    default_fee_type: str = "",
+    allow_review_prefill: bool = True,
+    ui_logger=None,
+    today: Optional[_date] = None,
+    session=None,
+) -> Dict:
     log = make_logger(ui_logger)
     result = {
         "processed": 0, "success": 0, "failed": 0, "skipped": 0,
@@ -2213,8 +2328,18 @@ def append_change_order_charges(region: str, rows: List[Dict], ui_logger=None) -
     return result
 
 
-def flag_cancelled_pending_orders(region: str, session, ui_logger=None) -> Dict:
-    """排程複查待對帳區；取消訂單在同列 M 欄標記。"""
+def flag_cancelled_pending_orders(region: str, session, ui_logger=None, today: Optional[_date] = None) -> Dict:
+    """排程複查待對帳區；取消訂單在同列 M 欄標記。1 月前一年度檔的待對帳列也一起複查。"""
+    if current_sheet_year() is None and len(january_years(today)) > 1:
+        results = []
+        for year in january_years(today):
+            with sheet_year(year):
+                results.append(_flag_cancelled_one(region, session, ui_logger))
+        return merge_results(results)
+    return _flag_cancelled_one(region, session, ui_logger)
+
+
+def _flag_cancelled_one(region: str, session, ui_logger=None) -> Dict:
     log = make_logger(ui_logger)
     log(f"===== 開始複查「{region}」待對帳列是否已取消 =====")
     ws = get_atm_worksheet(region)
@@ -2394,6 +2519,22 @@ def match_and_reconcile(region: str, session, row_spec: str = "", ui_logger=None
     ③ 只處理 T 欄「已配對」的列（見 rows_ready_for_reconcile）；only_matched_rows=True（手動勾選 ②＋③）
     時再限縮為這次 ② 剛配對的列。確認信只發給這次才改成已付款、付款日是今天的訂單。
     """
+    years = _run_years(today, row_spec)
+    if years != [None]:
+        log = make_logger(ui_logger)
+        items = []
+        for year in years:
+            log(f"----- {region} {year} 年度 ATM 檔 -----")
+            with sheet_year(year):
+                one = match_and_reconcile(
+                    region, session, row_spec=row_spec, ui_logger=ui_logger,
+                    allow_review_prefill=allow_review_prefill, overwrite_existing=overwrite_existing,
+                    do_mark_paid=do_mark_paid, do_issue_invoice=do_issue_invoice, do_send_mail=do_send_mail,
+                    only_matched_rows=only_matched_rows, today=today)
+            _tag_year(one.get("match") or {}, year)
+            _tag_year(one.get("reconcile") or {}, year)
+            items.append(one)
+        return merge_results(items)
     log = make_logger(ui_logger)
     item = {"match": {}, "reconcile": {}, "reconcile_rows": []}
     log(f"===== ② 配對銀行明細（{region}）=====")
