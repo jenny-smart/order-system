@@ -66,6 +66,25 @@ def level_of(gap: int, period_a: str, period_b: str) -> tuple[int, str]:
     return LEVELS[2] if gap <= 3 else LEVELS[3]
 
 
+_PHONE_LINE_RE = re.compile(r"^0\d[\d\-－\s]{7,}$")
+_SKIP_LINE_RE = re.compile(r"^(?:(?:LC|TT|KK)\d+|代客預[訂約]\s*[：:].*)$")
+
+
+def booker_name(row_text: str, fallback: str = "") -> str:
+    """訂購人＝卡片上電話那一行的上一行（卡片順序：〔代客預訂：○○〕／訂購人／電話／Email）。
+
+    不用 memo.extract_name_from_text_block：它只認 2～4 個中文字，公司名稱（英鼎資產股份有限公司）、
+    英文姓名會被跳過，誤抓到下面的服務類型「居家清潔」。
+    """
+    lines = [x.strip() for x in str(row_text or "").splitlines() if x.strip()]
+    for i, line in enumerate(lines):
+        if _PHONE_LINE_RE.match(line):
+            if i > 0 and not _SKIP_LINE_RE.match(lines[i - 1]) and not _PHONE_LINE_RE.match(lines[i - 1]):
+                return lines[i - 1]
+            break
+    return customer_name(row_text, fallback) if is_proxy(row_text) else str(fallback or "")
+
+
 def source_text(row_text: str) -> str:
     return f"代客預訂：{proxy_booker(row_text)}" if is_proxy(row_text) else "客人自訂"
 
@@ -148,7 +167,7 @@ def _order_view(item: dict) -> dict:
         "source": source_text(text),
         "proxy": is_proxy(text),
         "status": item.get("purchase_status_text") or item.get("purchase_status_name", ""),
-        "name": customer_name(text, item.get("name", "")),
+        "name": booker_name(text, item.get("name", "")),
         "address": str(item.get("address", "") or ""),
         "line_url": str(item.get("line_url", "") or ""),
     }
