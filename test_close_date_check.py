@@ -89,10 +89,28 @@ class FindCloseOrdersTest(unittest.TestCase):
         self.assertEqual([(p["訂單A"], p["訂單B"]) for p in pairs],
                          [("LC8", "LC9"), ("LC1", "LC3"), ("LC2", "LC3")])
 
-    def test_different_addresses_are_both_shown(self):
+    def test_same_customer_different_address_is_not_flagged(self):
+        stats = {}
+        # 劉育維：同一天、不同地址；英鼎：相差 1 天、不同地址
         pairs = cdc.find_close_orders(items(
-            card("LC1"), card("LC2", service="2026-12-06 (日)", address="新北市板橋區文化路1號")), TODAY)
-        self.assertEqual(pairs[0]["地址"], "A：台北市大安區復興南路一段1號／B：新北市板橋區文化路1號")
+            card("LC00220655", service="2026-12-24 (四)", period="14:00 - 18:00", phone="0988056193",
+                 name="劉育維", address="新北市板橋區華江一路362號2樓"),
+            card("LC00220653", service="2026-12-24 (四)", period="09:00 - 16:00", phone="0988056193",
+                 name="劉育維", address="新北市板橋區華江一路280號7樓"),
+            card("LC00220310", service="2026-12-28 (一)", phone="0958402867",
+                 name="英鼎資產股份有限公司", address="台北市士林區至誠路二段76號11樓"),
+            card("LC00220316", service="2026-12-29 (二)", phone="0958402867",
+                 name="英鼎資產股份有限公司", address="台北市松山區南京東路五段21-6號7樓"),
+        ), TODAY, stats=stats)
+        self.assertEqual(pairs, [])
+        self.assertEqual(stats, {"diff_address": 2})
+
+    def test_same_address_with_tai_variant_or_missing_is_kept(self):
+        pairs = cdc.find_close_orders(items(
+            card("LC1", address="臺北市大安區復興南路一段1號"), card("LC2", address="台北市大安區復興南路一段1號")), TODAY)
+        self.assertEqual(len(pairs), 1)
+        pairs = cdc.find_close_orders(items(card("LC1"), card("LC2", address="")), TODAY)
+        self.assertEqual(pairs[0]["地址"], "台北市大安區復興南路一段1號")
 
 
 class BookerNameTest(unittest.TestCase):
@@ -164,7 +182,8 @@ class FetchTest(unittest.TestCase):
                 patch("memo_system.memo.parse_edit_page", return_value={"customer_memo": "", "service_date": ""}):
             result = cdc.check(MagicMock(), TODAY, days=30, max_gap=6)
         self.assertEqual(fetch.call_args.args[1:], (TODAY, date(2026, 12, 31)))
-        self.assertEqual((result["orders"], len(result["pairs"]), result["merged_excluded"]), (2, 1, 0))
+        self.assertEqual((result["orders"], len(result["pairs"]), result["merged_excluded"], result["address_excluded"]),
+                         (2, 1, 0, 0))
 
 
 class MergedOrderTest(unittest.TestCase):
@@ -189,7 +208,8 @@ class MergedOrderTest(unittest.TestCase):
         self.assertTrue(items(card("LC00220571"))[0]["edit_url"].endswith("/purchase/edit/900220571"))
 
     def test_same_day_pair_with_merge_memo_is_excluded(self):
-        for memo_text in ("榮耀西門大樓\nLC1＋LC2合併4人4小時", "LC1＋LC2合併訂單，2人-09-13點＋1人-14-17點"):
+        for memo_text in ("榮耀西門大樓\nLC1＋LC2合併4人4小時", "LC1＋LC2合併訂單，2人-09-13點＋1人-14-17點",
+                          "合併LC1+LC2 3人6小時服務"):
             kept, excluded = self._run({"LC1": memo_text}, [card("LC1"), card("LC2", proxy="瑋萱")])
             self.assertEqual((kept, excluded), ([], 1), memo_text)
 
