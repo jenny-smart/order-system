@@ -2,6 +2,11 @@
 """未配班檢查：讀 /schedule 灰底「未配班」名單，成立檸檬保留單／記錄只剩 1 人的時段。
 
 更新記錄：
+2026-12-02
+- 成立保留單盡量不放檸檬人（Jenny）：後台成單時可能自動派到未配班的檸檬人，
+  每張保留單成立後立刻看排班修改頁，有檸檬人就換成同時段灰底未配班、沒被重疊訂單占用、
+  不在本單的正式專員（星等高的優先）；換不到就維持原樣（之後照「檸檬人＋專員」規則處理），
+  不影響保留單成立結果（replace_reserve_lemons）。
 2026-11-27
 - 檸檬人保留單（Jenny）：在成立保留單的日期區間內，客服備註沒有「檸檬人勿動」時
   - 專員只有檸檬人 → 取消訂單；
@@ -163,6 +168,83 @@ def single_left(summary: Dict[tuple, Dict[str, int]]) -> List[Dict]:
 
 
 # ---------------------------------------------------------------------------
+# 2026-12-02：保留單成立後，把後台派到的檸檬人換成未配班正式專員
+# ---------------------------------------------------------------------------
+def _edit_label_name(label: str) -> tuple:
+    """排班修改頁選項「汪才開(3)」→（汪才開, 3.0）。"""
+    text = re.sub(r"\s+", "", str(label or ""))
+    m = re.match(r"^(.*?)[（(](\d+(?:\.\d+)?)[）)]$", text)
+    return (m.group(1), float(m.group(2))) if m else (text, 0.0)
+
+
+def pick_lemon_replacements(current: List[str], slots: List[Dict[str, str]], allowed: set,
+                            occupied: set = frozenset()) -> Dict[int, tuple]:
+    """檸檬人槽位 → (姓名, shiftId)。只用 allowed（灰底未配班正式專員）、沒被占用、不在本單的人；
+    同一人不重複，星等高的優先；換不到的槽位不放進結果。"""
+    in_order = {_edit_label_name(n)[0] for n in current if not _is_lemon(_edit_label_name(n)[0])}
+    used = set(in_order)
+    picks: Dict[int, tuple] = {}
+    for i, name in enumerate(current):
+        if not _is_lemon(_edit_label_name(name)[0]):
+            continue
+        cands = []
+        for label, shift_id in (slots[i] or {}).items():
+            cand, rating = _edit_label_name(label)
+            if cand and not _is_lemon(cand) and cand in allowed and cand not in occupied and cand not in used:
+                cands.append((-rating, cand, str(shift_id)))
+        if cands:
+            _r, cand, shift_id = sorted(cands)[0]
+            picks[i] = (cand, shift_id)
+            used.add(cand)
+    return picks
+
+
+def replace_reserve_lemons(session, base_url: str, order_no: str, service_date: str, period: str, group: str,
+                           get_html: Callable[[str], str]) -> Dict:
+    """保留單有檸檬人 → 盡量換成未配班正式專員。回傳 {changed: [...], staff: 換完的專員 or "", message}。
+    任何一步讀不到就不換（不影響保留單本身）。"""
+    import quick_order as qo
+    from shared.main_sub_order import _slot_current_names
+
+    purchase_id = qo._fetch_order_edit_id(session, order_no)
+    if not purchase_id:
+        return {"changed": [], "staff": "", "message": f"讀不到 {order_no} 的後台 ID，未檢查檸檬人"}
+    csrf, origin_ids, slots = qo._get_schedule_edit_info(session, base_url, service_date, purchase_id)
+    if not csrf or not origin_ids or len(origin_ids) != len(slots):
+        return {"changed": [], "staff": "", "message": "讀不到排班修改頁，未檢查檸檬人"}
+    current = _slot_current_names(slots, origin_ids)
+    if any(not n for n in current):
+        return {"changed": [], "staff": "", "message": "排班修改頁有槽位讀不到目前人員，未換檸檬人"}
+    if not any(_is_lemon(_edit_label_name(n)[0]) for n in current):
+        return {"changed": [], "staff": "", "message": ""}
+    allowed = set((scan_range(get_html, service_date, service_date).get((service_date, group)) or {}).keys())
+    occupied = qo._get_occupied_staff_for_period(session, base_url, service_date, period,
+                                                 exclude_purchase_id=purchase_id)
+    picks = pick_lemon_replacements(current, slots, allowed, {qo._staff_name_key(n) for n in occupied})
+    names_now = [_edit_label_name(n)[0] for n in current]
+    if not picks:
+        return {"changed": [], "staff": "", "message": "有檸檬人，但同時段沒有可換的未配班專員，維持原樣"}
+    fields = [("_token", csrf), ("_method", "PUT")] + [("originShiftId[]", str(o)) for o in origin_ids]
+    expected = []
+    for j, oid in enumerate(origin_ids):
+        sid = picks[j][1] if j in picks else str(oid)
+        fields.append((f"shiftId[{j}]", sid))
+        expected.append(sid)
+    resp = session.post(f"{base_url}/schedule/edit", params={"date": service_date, "purchase_id": purchase_id},
+                        data=fields, headers=qo.HEADERS, allow_redirects=True)
+    if resp.status_code not in (200, 302):
+        return {"changed": [], "staff": "", "message": f"換檸檬人失敗：HTTP {resp.status_code}"}
+    _c, origin_after, _s = qo._get_schedule_edit_info(session, base_url, service_date, purchase_id)
+    if [str(x) for x in origin_after] != expected:
+        return {"changed": [], "staff": "", "message": "換檸檬人已送出，但重讀後未確認到結果，請至後台檢查"}
+    changed = [f"{names_now[i]}→{picks[i][0]}" for i in sorted(picks)]
+    staff = " X ".join(picks[i][0] if i in picks else names_now[i] for i in range(len(names_now)))
+    left = sum(1 for i, n in enumerate(names_now) if _is_lemon(n) and i not in picks)
+    return {"changed": changed, "staff": staff,
+            "message": "已換掉檸檬人：" + "、".join(changed) + (f"（仍有 {left} 位檸檬人沒人可換）" if left else "")}
+
+
+# ---------------------------------------------------------------------------
 # 功能1：成立保留單
 # ---------------------------------------------------------------------------
 def _schedule_getter(lookup_result) -> Callable[[str], str]:
@@ -175,6 +257,7 @@ def create_reserve_orders(*, env_name: str, lookup_result, region: str, address:
                           payway: str = "儲值金", clean_type_id: str = "1", max_rounds: int = 10,
                           get_html: Optional[Callable[[str], str]] = None,
                           create_stored=None, create_single=None, finish=None, log_rows=None,
+                          replace_lemons=None,
                           log: Callable[[str], None] = lambda _t: None) -> List[Dict]:
     """依計畫成立保留單；每輪先重讀班表，後台人力不足時人數減 1 再試。
 
@@ -193,6 +276,18 @@ def create_reserve_orders(*, env_name: str, lookup_result, region: str, address:
     batch_id = ro._build_batch_id()
     caps = {(p["service_date"], p["group"]): int(p["person"]) for p in plan}
     results: List[Dict] = []
+    replace_lemons = replace_lemons or replace_reserve_lemons
+
+    def no_lemon(session, order_no, day, period, group, staff):
+        """2026-12-02：成立後盡量把檸檬人換成未配班專員；失敗只記 log，保留單照常算成立。"""
+        try:
+            out = replace_lemons(session, base_url, order_no, day, period, group, get_html)
+        except Exception as exc:
+            log(f"⚠️ {order_no} 檢查檸檬人失敗：{type(exc).__name__}: {exc}")
+            return staff
+        if out.get("message"):
+            log(f"{'🔄' if out.get('changed') else '⚠️'} {order_no} {out['message']}")
+        return out.get("staff") or staff
 
     def done(key, **row):
         results.append({"service_date": key[0], "group": key[1], **row})
@@ -244,11 +339,13 @@ def create_reserve_orders(*, env_name: str, lookup_result, region: str, address:
                     item = by_slot.get(order["slot"])
                     if not item:
                         continue
+                    staff = no_lemon(session, order["order_no"], order["date"], order["period_s"],
+                                     item["key"][1], order.get("staff"))
                     row = finish(session, base_url, order["order_no"], order["date"], order["period_s"],
-                                 order.get("staff"), 0, batch_id)
+                                 staff, 0, batch_id)
                     rows.append(row)
                     done(item["key"], period=item["period"], person=person, success=True,
-                         order_no=order["order_no"], staff=order.get("staff") or "",
+                         order_no=order["order_no"], staff=staff or "",
                          message="" if row.get("customer_memo_ok") else f"備註未寫入：{row.get('customer_memo_message')}")
                 log_rows(rows, batch_id)
                 for slot in outcome.get("unavailable") or []:
@@ -275,11 +372,13 @@ def create_reserve_orders(*, env_name: str, lookup_result, region: str, address:
                     else:
                         done(key, period=item["period"], person=0, success=False, order_no="", message=str(exc))
                     continue
-                row = finish(result.get("session") or lookup_result["session"], base_url, result["order_no"],
-                             key[0], item["period"], result.get("staff"), 0, batch_id)
+                session = result.get("session") or lookup_result["session"]
+                staff = no_lemon(session, result["order_no"], key[0], item["period"], key[1], result.get("staff"))
+                row = finish(session, base_url, result["order_no"],
+                             key[0], item["period"], staff, 0, batch_id)
                 log_rows([row], batch_id)
                 done(key, period=item["period"], person=item["person"], success=True,
-                     order_no=result["order_no"], staff=result.get("staff") or "",
+                     order_no=result["order_no"], staff=staff or "",
                      message="" if row.get("customer_memo_ok") else f"備註未寫入：{row.get('customer_memo_message')}")
     for key in list(caps):
         done(key, period="", person=0, success=False, order_no="", message=f"超過 {max_rounds} 輪仍未完成")
