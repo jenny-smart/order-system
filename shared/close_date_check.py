@@ -60,6 +60,12 @@ def _parse_date(text: str):
     return date(int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
 
 
+def normalize_address(address: str) -> str:
+    """比對用：去空白、臺→台、全形數字／符號轉半形。"""
+    text = str(address or "").translate(str.maketrans("０１２３４５６７８９－", "0123456789-"))
+    return re.sub(r"\s+", "", text).replace("臺", "台")
+
+
 def level_of(gap: int, period_a: str, period_b: str) -> tuple[int, str]:
     if gap == 0:
         return LEVELS[0] if period_a and period_a == period_b else LEVELS[1]
@@ -173,8 +179,12 @@ def _order_view(item: dict) -> dict:
     }
 
 
-def find_close_orders(items: list[dict], today: date, max_gap: int = DEFAULT_GAP) -> list[dict]:
-    """同電話、服務日期 ≥ today、相差 ≤ max_gap 天、且至少一筆非代客預訂的訂單組合。"""
+def find_close_orders(items: list[dict], today: date, max_gap: int = DEFAULT_GAP, stats: dict | None = None) -> list[dict]:
+    """同電話、同地址、服務日期 ≥ today、相差 ≤ max_gap 天、且至少一筆非代客預訂的訂單組合。
+
+    兩筆地址都有且不同（同一位客人不同地點）不列；有一筆讀不到地址時保留。
+    stats 有給時填入 {"diff_address": 不同地址排除組數}。
+    """
     reserve = normalize_phone(_reserve_phone())
     groups: dict[str, list[dict]] = {}
     for item in items:
@@ -185,6 +195,7 @@ def find_close_orders(items: list[dict], today: date, max_gap: int = DEFAULT_GAP
         groups.setdefault(phone, []).append(view)
 
     pairs = []
+    diff_address = 0
     for phone, orders in groups.items():
         orders.sort(key=lambda o: (o["date"], o["period"], o["order_no"]))
         for i, a in enumerate(orders):
@@ -194,9 +205,11 @@ def find_close_orders(items: list[dict], today: date, max_gap: int = DEFAULT_GAP
                     break
                 if a["proxy"] and b["proxy"]:
                     continue  # 兩筆都是客服代訂，不列
+                if a["address"] and b["address"] and normalize_address(a["address"]) != normalize_address(b["address"]):
+                    diff_address += 1
+                    continue  # 同一位客人不同地址（例：公司兩個據點），不列
                 rank, label = level_of(gap, a["period"], b["period"])
                 kind = "代客預訂＋客人自訂" if (a["proxy"] or b["proxy"]) else "客人自訂＋客人自訂"
-                same_addr = bool(a["address"]) and a["address"] == b["address"]
                 pairs.append({
                     "_rank": rank,
                     "標示": label,
@@ -215,10 +228,11 @@ def find_close_orders(items: list[dict], today: date, max_gap: int = DEFAULT_GAP
                     "B時段": b["period"],
                     "B來源": b["source"],
                     "B付款狀態": b["status"],
-                    "地址": a["address"] if same_addr or not b["address"] else
-                            (b["address"] if not a["address"] else f"A：{a['address']}／B：{b['address']}"),
+                    "地址": a["address"] or b["address"],
                     "客人備註": "",  # 只有同日組合會讀明細填入（exclude_merged）
                 })
+    if stats is not None:
+        stats["diff_address"] = diff_address
     pairs.sort(key=lambda p: (p["_rank"], p["A服務日期"], p["電話號碼"], p["訂單A"], p["訂單B"]))
     for p in pairs:
         p.pop("_rank")
@@ -278,7 +292,7 @@ def exclude_merged(session, pairs: list[dict], items: list[dict], log=None, prog
 
 def check(session, today: date, days: int = DEFAULT_DAYS, max_gap: int = DEFAULT_GAP, log=None,
           progress=None) -> dict:
-    """查今天～今天＋days-1 的訂單並比對；回傳 {"orders": 筆數, "pairs": [...], "merged_excluded": 組數}。
+    """查今天～今天＋days-1 的訂單並比對；回傳 {"orders", "pairs", "merged_excluded", "address_excluded"}。
 
     progress(階段, 已完成, 總數, 筆數)：見 fetch_upcoming_orders／exclude_merged。
     """
@@ -288,9 +302,13 @@ def check(session, today: date, days: int = DEFAULT_DAYS, max_gap: int = DEFAULT
         raise ValueError("門檻天數不可小於 0")
     end = today + timedelta(days=days - 1)
     items = fetch_upcoming_orders(session, today, end, log=log, progress=progress)
-    pairs = find_close_orders(items, today, max_gap)
+    stats: dict = {}
+    pairs = find_close_orders(items, today, max_gap, stats)
+    if stats["diff_address"] and log:
+        log(f"同一位客人不同地址，排除 {stats['diff_address']} 組")
     pairs, excluded = exclude_merged(session, pairs, items, log=log, progress=progress)
-    return {"orders": len(items), "start": today, "end": end, "pairs": pairs, "merged_excluded": excluded}
+    return {"orders": len(items), "start": today, "end": end, "pairs": pairs, "merged_excluded": excluded,
+            "address_excluded": stats["diff_address"]}
 
 
 def phone_search_url(base_url: str, phone: str) -> str:
@@ -325,7 +343,7 @@ def run(env: str = "prod", days: int = DEFAULT_DAYS, max_gap: int = DEFAULT_GAP,
             result[region] = res
             # 紀錄只印筆數與訂單編號，不印客戶姓名、電話
             print(f"{region} 訂單 {res['orders']} 筆，日期接近 {len(res['pairs'])} 組"
-                  f"（合併訂單排除 {res['merged_excluded']} 組）", flush=True)
+                  f"（合併訂單排除 {res['merged_excluded']} 組、不同地址排除 {res['address_excluded']} 組）", flush=True)
             for p in res["pairs"]:
                 print(f"  {p['標示']} {p['訂單A']}({p['A服務日期']}) ↔ {p['訂單B']}({p['B服務日期']}) {p['類型']}",
                       flush=True)
