@@ -213,6 +213,12 @@ class MergedOrderTest(unittest.TestCase):
             kept, excluded = self._run({"LC1": memo_text}, [card("LC1"), card("LC2", proxy="瑋萱")])
             self.assertEqual((kept, excluded), ([], 1), memo_text)
 
+    def test_orders_mentioned_in_merge_memo_are_merged_too(self):
+        # 只有主單 LC1 有備註；LC2／LC3 那組也要排除
+        kept, excluded = self._run({"LC1": "合併LC1+LC2+LC3 3人6小時服務"},
+                                   [card("LC1"), card("LC2", proxy="瑋萱"), card("LC3", period="14:00 - 17:00")])
+        self.assertEqual((kept, excluded), ([], 3))
+
     def test_same_day_pair_without_merge_memo_is_kept_with_memo_column(self):
         kept, excluded = self._run({"LC1": "請帶拖鞋"}, [card("LC1"), card("LC2")])
         self.assertEqual((len(kept), excluded), (1, 0))

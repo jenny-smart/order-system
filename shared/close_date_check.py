@@ -239,6 +239,9 @@ def find_close_orders(items: list[dict], today: date, max_gap: int = DEFAULT_GAP
     return pairs
 
 
+_ORDER_NO_IN_MEMO_RE = re.compile(r"(?:LC|TT|KK)\d+")
+
+
 def is_merged_memo(memo_text: str) -> bool:
     return MERGE_KEYWORD in str(memo_text or "")
 
@@ -270,7 +273,12 @@ def exclude_merged(session, pairs: list[dict], items: list[dict], log=None, prog
     if unread:
         log(f"[同日組合] ⚠️ {len(unread)} 筆訂單明細讀不到客人備註：{'、'.join(sorted(unread))}")
     memos = {x["order_no"]: str(x.get("customer_memo", "") or "").strip() for x in targets}
-    merged = {no for no, text in memos.items() if no not in unread and is_merged_memo(text)}
+    merged = set()
+    for no, text in memos.items():
+        if no not in unread and is_merged_memo(text):
+            merged.add(no)
+            # 人工寫的合併備註可能只寫在其中一張；備註裡提到的訂單編號也算合併（例：主單寫「LC1＋LC2＋LC3合併…」→ LC2／LC3 那組也不列）
+            merged.update(_ORDER_NO_IN_MEMO_RE.findall(text))
 
     def memo_cell(no):
         if no in unread:
