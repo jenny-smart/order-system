@@ -217,6 +217,7 @@ def find_close_orders(items: list[dict], today: date, max_gap: int = DEFAULT_GAP
                     "B付款狀態": b["status"],
                     "地址": a["address"] if same_addr or not b["address"] else
                             (b["address"] if not a["address"] else f"A：{a['address']}／B：{b['address']}"),
+                    "客人備註": "",  # 只有同日組合會讀明細填入（exclude_merged）
                 })
     pairs.sort(key=lambda p: (p["_rank"], p["A服務日期"], p["電話號碼"], p["訂單A"], p["訂單B"]))
     for p in pairs:
@@ -246,11 +247,29 @@ def exclude_merged(session, pairs: list[dict], items: list[dict], log=None, prog
         progress(PHASE_MEMO, 0, total, total)
     log(f"[同日組合] {len(same_day)} 組，讀取 {total} 筆訂單明細的客人備註")
     targets = [by_no[no] for no in nos]
+    for x in targets:
+        x.pop("customer_memo", None)  # 沒讀到就維持沒有這個欄位，才分得出「空白」與「未讀到」
     memo.enrich_items_from_detail(session, targets, log=log)
     if progress:
         progress(PHASE_MEMO, total, total, total)
-    merged = {x["order_no"] for x in targets if is_merged_memo(x.get("customer_memo", ""))}
-    kept = [p for p in pairs if not (p["相差天數"] == 0 and ({p["訂單A"], p["訂單B"]} & merged))]
+    unread = {x["order_no"] for x in targets if "customer_memo" not in x or not x.get("_detail")}
+    if unread:
+        log(f"[同日組合] ⚠️ {len(unread)} 筆訂單明細讀不到客人備註：{'、'.join(sorted(unread))}")
+    memos = {x["order_no"]: str(x.get("customer_memo", "") or "").strip() for x in targets}
+    merged = {no for no, text in memos.items() if no not in unread and is_merged_memo(text)}
+
+    def memo_cell(no):
+        if no in unread:
+            return "（未讀到客人備註）"
+        return memos.get(no, "") or "（空白）"
+
+    kept = []
+    for p in pairs:
+        if p["相差天數"] == 0:
+            if {p["訂單A"], p["訂單B"]} & merged:
+                continue
+            p["客人備註"] = f"A：{memo_cell(p['訂單A'])}／B：{memo_cell(p['訂單B'])}"
+        kept.append(p)
     excluded = len(pairs) - len(kept)
     if excluded:
         log(f"[同日組合] 客人備註標示合併訂單，排除 {excluded} 組")
