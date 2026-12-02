@@ -2,6 +2,10 @@
 """未配班檢查：讀 /schedule 灰底「未配班」名單，成立檸檬保留單／記錄只剩 1 人的時段。
 
 更新記錄：
+2026-12-02
+- 保留單有檸檬人就先取消再重新成單（Jenny）：剛成立的保留單被後台派到檸檬人時，同樣取消後
+  重新成單，該時段人數＝上一張人數－檸檬人數，減到 0 就不再成立；最多 MAX_REBUILD_STEPS 輪
+  （原本只做 2 輪，第 2 輪成立的單有檸檬人會留到下一次排程）。
 2026-11-27
 - 檸檬人保留單（Jenny）：在成立保留單的日期區間內，客服備註沒有「檸檬人勿動」時
   - 專員只有檸檬人 → 取消訂單；
@@ -389,17 +393,32 @@ def _cancel_rows(env_name, backend_email, backend_password, rows, canceller=None
         return [{**r, "ok": False, "message": f"取消失敗：{exc}"} for r in rows]
 
 
+MAX_REBUILD_STEPS = 6
+
+
+def _row_slot(row: Dict) -> Optional[tuple]:
+    info = PERIOD_INFO.get(re.sub(r"\s+", "", str(row.get("period") or "")))
+    return (str(row.get("service_date") or ""), info[0]) if info else None
+
+
 def merge_and_create(*, env_name: str, backend_email: str, backend_password: str, lookup_result, region: str,
                      address: str, date_start: str, date_end: str, payway: str = "儲值金",
                      get_html: Optional[Callable[[str], str]] = None, finder=None, canceller=None, creator=None,
                      log: Callable[[str], None] = lambda _t: None) -> Dict[str, List[Dict]]:
     """取消檸檬人保留單（只有檸檬人／檸檬人＋專員，有「檸檬人勿動」的不動）、合併單人保留單
-    → 依未配班成立保留單（被取消的專員回到未配班，一併重建）→ 再檢查一次，有取消就再成立。"""
+    → 依未配班成立保留單（被取消的專員回到未配班，一併重建）→ 再檢查，有取消就再成立。
+
+    2026-12-02：剛成立的保留單被後台派到檸檬人 → 一樣先取消再重新成單；同時段重新成單的人數
+    ＝上一張的人數－檸檬人數（後台派不到這麼多正式專員才會補檸檬人），減到 0 就不再成立。
+    最多 MAX_REBUILD_STEPS 輪。"""
     get_html = get_html or _schedule_getter(lookup_result)
     creator = creator or create_reserve_orders
     cancelled: List[Dict] = []
     created: List[Dict] = []
-    for step in range(2):
+    given_up: List[Dict] = []
+    caps: Dict[tuple, int] = {}       # 本次成立後又有檸檬人的時段 → 重新成單人數上限
+    ours: set = set()                 # 本次成立的保留單編號
+    for step in range(MAX_REBUILD_STEPS):
         rows = _fetch_reserve_rows(env_name, backend_email, backend_password, date_start, date_end, finder)
         lemons = lemon_only_reserves(rows)
         if lemons:
@@ -413,19 +432,42 @@ def merge_and_create(*, env_name: str, backend_email: str, backend_password: str
                 f"{r.get('service_date')} {r.get('order_no')}({r.get('staff')})" for r in mixed))
             cancelled += [{**r, "merge_group": "檸檬人＋專員"} for r in
                           _cancel_rows(env_name, backend_email, backend_password, mixed, canceller)]
+        ok_now = {str(c.get("order_no") or "") for c in cancelled if c.get("ok")}
+        for r in lemons + mixed:
+            no, slot = str(r.get("order_no") or ""), _row_slot(r)
+            if no in ours and no in ok_now and slot:
+                names = _staff_names(r.get("staff"))
+                cap = len(names) - sum(1 for n in names if _is_lemon(n))
+                caps[slot] = min(caps.get(slot, cap), cap)
+                log(f"{no} 剛成立就派到檸檬人，{slot[0]} {slot[1]} 重新成單改 {cap} 人")
+        created = [c for c in created if str(c.get("order_no") or "") not in ok_now]
         groups = single_reserve_groups(rows)
         if groups:
             cancelled += cancel_single_reserve_groups(env_name, backend_email, backend_password, groups, canceller, log)
-        if step == 1 and not (groups or lemons or mixed):
+        if step > 0 and not (groups or lemons or mixed):
             break
-        plan = build_plan(scan_range(get_html, date_start, date_end))
+        plan = []
+        for p in build_plan(scan_range(get_html, date_start, date_end)):
+            cap = caps.get((p["service_date"], p["group"]))
+            if cap is None:
+                plan.append(p)
+            elif cap <= 0:
+                if not any(g["service_date"] == p["service_date"] and g["group"] == p["group"] for g in given_up):
+                    log(f"{p['service_date']} {p['group']} 後台只派得到檸檬人，已取消、不再成立")
+                    given_up.append({"service_date": p["service_date"], "group": p["group"], "period": "",
+                                     "person": 0, "success": False, "order_no": "",
+                                     "message": "後台只派得到檸檬人，已取消、不再成立"})
+            else:
+                plan.append({**p, "person": min(int(p["person"]), cap)})
         if step == 0 and not groups and not lemons and not mixed and not plan:
             break
         if plan:
             log(f"{len(plan)} 個日期時段有未配班，成立保留單")
-            created += creator(env_name=env_name, lookup_result=lookup_result, region=region, address=address,
-                               plan=plan, payway=payway, get_html=get_html, log=log)
-    return {"cancelled": cancelled, "created": created}
+            new = creator(env_name=env_name, lookup_result=lookup_result, region=region, address=address,
+                          plan=plan, payway=payway, get_html=get_html, log=log)
+            ours |= {str(r.get("order_no")) for r in new if r.get("success") and r.get("order_no")}
+            created += new
+    return {"cancelled": cancelled, "created": created + given_up}
 
 
 # ---------------------------------------------------------------------------
