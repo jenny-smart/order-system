@@ -7,6 +7,7 @@
 - 列出代客預訂＋客人自訂、客人自訂＋客人自訂的日期接近組合；兩筆都是代客預訂的不列。只查詢，不修改後台。
 - 顯示即時進度條（查詢第幾段／總段數、累計訂單筆數；讀取客人備註）。
 - 同日組合的客人備註標示合併訂單就不列，畫面顯示排除組數。
+- 同一位客人不同地址不列，畫面顯示排除組數。
 """
 from datetime import datetime
 
@@ -22,7 +23,8 @@ def render(backend_email, backend_password, env):
     step("1", "近日期訂單檢查：非代客預訂且服務日期接近")
     info_panel("使用說明", [
         "只查服務日期在今天以後、付款狀態「已付款」「待付款」的訂單；後台帳密決定查哪一區。",
-        "同一支電話的訂單放一組，任兩筆服務日期相差在門檻天數以內就列出（檸檬保留帳號的保留單不算）。",
+        "同一支電話、同一個地址的訂單放一組，任兩筆服務日期相差在門檻天數以內就列出（檸檬保留帳號的保留單不算）。",
+        "同一位客人但地址不同（例：公司兩個據點）不列入。",
         "兩筆都是代客預訂的不列；代客預訂＋客人自己在官網下的、或兩筆都是客人自己下的才列，可能是重複下單。",
         "🔴 同日同時段：疑似重複下單｜🟠 同日不同時段（也可能是刻意分兩段）｜🟡 相差 1～3 天｜⚪ 相差 4 天以上。",
         "同日的組合會讀兩筆訂單的客人備註，任一筆標示合併訂單（例：LC…＋LC…合併訂單）就不列入。",
@@ -72,7 +74,7 @@ def render(backend_email, backend_password, env):
     pairs = result["pairs"]
     st.caption(f"服務日期 {result['start']:%Y/%m/%d} ～ {result['end']:%Y/%m/%d}｜訂單 {result['orders']} 筆｜"
                f"相差 {state['gap']} 天以內 {len(pairs)} 組｜"
-               f"合併訂單已排除 {result.get('merged_excluded', 0)} 組")
+               f"合併訂單已排除 {result.get('merged_excluded', 0)} 組｜不同地址已排除 {result.get('address_excluded', 0)} 組")
     with st.expander("查詢 LOG"):
         st.text("\n".join(state["logs"]) or "（無）")
     if not pairs:

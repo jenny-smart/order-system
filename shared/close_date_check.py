@@ -60,10 +60,35 @@ def _parse_date(text: str):
     return date(int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
 
 
+def normalize_address(address: str) -> str:
+    """比對用：去空白、臺→台、全形數字／符號轉半形。"""
+    text = str(address or "").translate(str.maketrans("０１２３４５６７８９－", "0123456789-"))
+    return re.sub(r"\s+", "", text).replace("臺", "台")
+
+
 def level_of(gap: int, period_a: str, period_b: str) -> tuple[int, str]:
     if gap == 0:
         return LEVELS[0] if period_a and period_a == period_b else LEVELS[1]
     return LEVELS[2] if gap <= 3 else LEVELS[3]
+
+
+_PHONE_LINE_RE = re.compile(r"^0\d[\d\-－\s]{7,}$")
+_SKIP_LINE_RE = re.compile(r"^(?:(?:LC|TT|KK)\d+|代客預[訂約]\s*[：:].*)$")
+
+
+def booker_name(row_text: str, fallback: str = "") -> str:
+    """訂購人＝卡片上電話那一行的上一行（卡片順序：〔代客預訂：○○〕／訂購人／電話／Email）。
+
+    不用 memo.extract_name_from_text_block：它只認 2～4 個中文字，公司名稱（英鼎資產股份有限公司）、
+    英文姓名會被跳過，誤抓到下面的服務類型「居家清潔」。
+    """
+    lines = [x.strip() for x in str(row_text or "").splitlines() if x.strip()]
+    for i, line in enumerate(lines):
+        if _PHONE_LINE_RE.match(line):
+            if i > 0 and not _SKIP_LINE_RE.match(lines[i - 1]) and not _PHONE_LINE_RE.match(lines[i - 1]):
+                return lines[i - 1]
+            break
+    return customer_name(row_text, fallback) if is_proxy(row_text) else str(fallback or "")
 
 
 def source_text(row_text: str) -> str:
@@ -148,14 +173,18 @@ def _order_view(item: dict) -> dict:
         "source": source_text(text),
         "proxy": is_proxy(text),
         "status": item.get("purchase_status_text") or item.get("purchase_status_name", ""),
-        "name": customer_name(text, item.get("name", "")),
+        "name": booker_name(text, item.get("name", "")),
         "address": str(item.get("address", "") or ""),
         "line_url": str(item.get("line_url", "") or ""),
     }
 
 
-def find_close_orders(items: list[dict], today: date, max_gap: int = DEFAULT_GAP) -> list[dict]:
-    """同電話、服務日期 ≥ today、相差 ≤ max_gap 天、且至少一筆非代客預訂的訂單組合。"""
+def find_close_orders(items: list[dict], today: date, max_gap: int = DEFAULT_GAP, stats: dict | None = None) -> list[dict]:
+    """同電話、同地址、服務日期 ≥ today、相差 ≤ max_gap 天、且至少一筆非代客預訂的訂單組合。
+
+    兩筆地址都有且不同（同一位客人不同地點）不列；有一筆讀不到地址時保留。
+    stats 有給時填入 {"diff_address": 不同地址排除組數}。
+    """
     reserve = normalize_phone(_reserve_phone())
     groups: dict[str, list[dict]] = {}
     for item in items:
@@ -166,6 +195,7 @@ def find_close_orders(items: list[dict], today: date, max_gap: int = DEFAULT_GAP
         groups.setdefault(phone, []).append(view)
 
     pairs = []
+    diff_address = 0
     for phone, orders in groups.items():
         orders.sort(key=lambda o: (o["date"], o["period"], o["order_no"]))
         for i, a in enumerate(orders):
@@ -175,9 +205,11 @@ def find_close_orders(items: list[dict], today: date, max_gap: int = DEFAULT_GAP
                     break
                 if a["proxy"] and b["proxy"]:
                     continue  # 兩筆都是客服代訂，不列
+                if a["address"] and b["address"] and normalize_address(a["address"]) != normalize_address(b["address"]):
+                    diff_address += 1
+                    continue  # 同一位客人不同地址（例：公司兩個據點），不列
                 rank, label = level_of(gap, a["period"], b["period"])
                 kind = "代客預訂＋客人自訂" if (a["proxy"] or b["proxy"]) else "客人自訂＋客人自訂"
-                same_addr = bool(a["address"]) and a["address"] == b["address"]
                 pairs.append({
                     "_rank": rank,
                     "標示": label,
@@ -196,13 +228,18 @@ def find_close_orders(items: list[dict], today: date, max_gap: int = DEFAULT_GAP
                     "B時段": b["period"],
                     "B來源": b["source"],
                     "B付款狀態": b["status"],
-                    "地址": a["address"] if same_addr or not b["address"] else
-                            (b["address"] if not a["address"] else f"A：{a['address']}／B：{b['address']}"),
+                    "地址": a["address"] or b["address"],
+                    "客人備註": "",  # 只有同日組合會讀明細填入（exclude_merged）
                 })
+    if stats is not None:
+        stats["diff_address"] = diff_address
     pairs.sort(key=lambda p: (p["_rank"], p["A服務日期"], p["電話號碼"], p["訂單A"], p["訂單B"]))
     for p in pairs:
         p.pop("_rank")
     return pairs
+
+
+_ORDER_NO_IN_MEMO_RE = re.compile(r"(?:LC|TT|KK)\d+")
 
 
 def is_merged_memo(memo_text: str) -> bool:
@@ -227,11 +264,34 @@ def exclude_merged(session, pairs: list[dict], items: list[dict], log=None, prog
         progress(PHASE_MEMO, 0, total, total)
     log(f"[同日組合] {len(same_day)} 組，讀取 {total} 筆訂單明細的客人備註")
     targets = [by_no[no] for no in nos]
+    for x in targets:
+        x.pop("customer_memo", None)  # 沒讀到就維持沒有這個欄位，才分得出「空白」與「未讀到」
     memo.enrich_items_from_detail(session, targets, log=log)
     if progress:
         progress(PHASE_MEMO, total, total, total)
-    merged = {x["order_no"] for x in targets if is_merged_memo(x.get("customer_memo", ""))}
-    kept = [p for p in pairs if not (p["相差天數"] == 0 and ({p["訂單A"], p["訂單B"]} & merged))]
+    unread = {x["order_no"] for x in targets if "customer_memo" not in x or not x.get("_detail")}
+    if unread:
+        log(f"[同日組合] ⚠️ {len(unread)} 筆訂單明細讀不到客人備註：{'、'.join(sorted(unread))}")
+    memos = {x["order_no"]: str(x.get("customer_memo", "") or "").strip() for x in targets}
+    merged = set()
+    for no, text in memos.items():
+        if no not in unread and is_merged_memo(text):
+            merged.add(no)
+            # 人工寫的合併備註可能只寫在其中一張；備註裡提到的訂單編號也算合併（例：主單寫「LC1＋LC2＋LC3合併…」→ LC2／LC3 那組也不列）
+            merged.update(_ORDER_NO_IN_MEMO_RE.findall(text))
+
+    def memo_cell(no):
+        if no in unread:
+            return "（未讀到客人備註）"
+        return memos.get(no, "") or "（空白）"
+
+    kept = []
+    for p in pairs:
+        if p["相差天數"] == 0:
+            if {p["訂單A"], p["訂單B"]} & merged:
+                continue
+            p["客人備註"] = f"A：{memo_cell(p['訂單A'])}／B：{memo_cell(p['訂單B'])}"
+        kept.append(p)
     excluded = len(pairs) - len(kept)
     if excluded:
         log(f"[同日組合] 客人備註標示合併訂單，排除 {excluded} 組")
@@ -240,7 +300,7 @@ def exclude_merged(session, pairs: list[dict], items: list[dict], log=None, prog
 
 def check(session, today: date, days: int = DEFAULT_DAYS, max_gap: int = DEFAULT_GAP, log=None,
           progress=None) -> dict:
-    """查今天～今天＋days-1 的訂單並比對；回傳 {"orders": 筆數, "pairs": [...], "merged_excluded": 組數}。
+    """查今天～今天＋days-1 的訂單並比對；回傳 {"orders", "pairs", "merged_excluded", "address_excluded"}。
 
     progress(階段, 已完成, 總數, 筆數)：見 fetch_upcoming_orders／exclude_merged。
     """
@@ -250,9 +310,13 @@ def check(session, today: date, days: int = DEFAULT_DAYS, max_gap: int = DEFAULT
         raise ValueError("門檻天數不可小於 0")
     end = today + timedelta(days=days - 1)
     items = fetch_upcoming_orders(session, today, end, log=log, progress=progress)
-    pairs = find_close_orders(items, today, max_gap)
+    stats: dict = {}
+    pairs = find_close_orders(items, today, max_gap, stats)
+    if stats["diff_address"] and log:
+        log(f"同一位客人不同地址，排除 {stats['diff_address']} 組")
     pairs, excluded = exclude_merged(session, pairs, items, log=log, progress=progress)
-    return {"orders": len(items), "start": today, "end": end, "pairs": pairs, "merged_excluded": excluded}
+    return {"orders": len(items), "start": today, "end": end, "pairs": pairs, "merged_excluded": excluded,
+            "address_excluded": stats["diff_address"]}
 
 
 def phone_search_url(base_url: str, phone: str) -> str:
@@ -287,7 +351,7 @@ def run(env: str = "prod", days: int = DEFAULT_DAYS, max_gap: int = DEFAULT_GAP,
             result[region] = res
             # 紀錄只印筆數與訂單編號，不印客戶姓名、電話
             print(f"{region} 訂單 {res['orders']} 筆，日期接近 {len(res['pairs'])} 組"
-                  f"（合併訂單排除 {res['merged_excluded']} 組）", flush=True)
+                  f"（合併訂單排除 {res['merged_excluded']} 組、不同地址排除 {res['address_excluded']} 組）", flush=True)
             for p in res["pairs"]:
                 print(f"  {p['標示']} {p['訂單A']}({p['A服務日期']}) ↔ {p['訂單B']}({p['B服務日期']}) {p['類型']}",
                       flush=True)
