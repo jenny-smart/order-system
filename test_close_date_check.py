@@ -94,6 +94,20 @@ class FindCloseOrdersTest(unittest.TestCase):
         self.assertEqual(pairs[0]["地址"], "A：台北市大安區復興南路一段1號／B：新北市板橋區文化路1號")
 
 
+class BookerNameTest(unittest.TestCase):
+    def test_company_and_english_names_are_not_service_type(self):
+        for name in ("英鼎資產股份有限公司", "Mary Chen", "王小明"):
+            pairs = cdc.find_close_orders(items(card("LC1", name=name), card("LC2", name=name)), TODAY)
+            self.assertEqual(pairs[0]["訂購人"], name)
+
+    def test_proxy_card_skips_proxy_line(self):
+        text = "LC00220310\n代客預訂：瑋萱\n英鼎資產股份有限公司\n0958402867\na@b.tw\n居家清潔"
+        self.assertEqual(cdc.booker_name(text), "英鼎資產股份有限公司")
+
+    def test_no_name_line_uses_fallback(self):
+        self.assertEqual(cdc.booker_name("LC1\n0958402867\n居家清潔", "備援"), "備援")
+
+
 class FetchTest(unittest.TestCase):
     def test_service_date_chunks_statuses_and_dedupe(self):
         seen = []
