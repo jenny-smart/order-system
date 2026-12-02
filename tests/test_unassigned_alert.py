@@ -98,5 +98,14 @@ class SettingsTest(unittest.TestCase):
             ua.save_settings([], 0, lambda: ws2)
 
 
+class SummaryTest(unittest.TestCase):
+    def test_label_and_summary_show_date_and_count(self):
+        rows = [{"日期": "2027-01-23", "時段": "上午", "人數": 2}, {"日期": "2027-01-24", "時段": "全天", "人數": 3},
+                {"日期": "2027-01-25", "時段": "下午", "人數": 2}]
+        self.assertEqual(ua.label(rows[0]), "01/23(六) 上午 2人")
+        self.assertEqual(ua.summary_text(rows), "01/23(六) 上午 2人、01/24(日) 全天 3人、01/25(一) 下午 2人")
+        self.assertEqual(ua.summary_text(rows, limit=2), "01/23(六) 上午 2人、01/24(日) 全天 3人、…等 3 個時段")
+
+
 if __name__ == "__main__":
     unittest.main()

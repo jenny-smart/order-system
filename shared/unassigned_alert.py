@@ -4,6 +4,7 @@
 
 更新記錄：
 2026-12-02
+- 提醒視窗、頁面狀態列、桌面通知都同時列出日期與人數（例「01/23(六) 上午 2人」）。
 - 新增（Jenny）。頁面：function/unassigned_alert_page.py（功能選單「未配班提醒」）。
   · 日期區間可設定多個；提醒人數預設 2（≥ 人數就提醒）。設定存主控表「參數設定」
     （執行系統＝訂單系統、執行功能＝未配班提醒），所有人共用；是否開啟提醒則是各自瀏覽器的事。
@@ -90,6 +91,22 @@ def find_alerts(summary: Dict[tuple, Dict[str, int]], threshold: int = DEFAULT_T
             rows.append({"日期": day, "時段": group, "人數": len(people),
                          "未配班專員": "、".join(f"{n}({h}h)" for n, h in sorted(people.items()))})
     return rows
+
+
+_WEEKDAYS = "一二三四五六日"
+
+
+def label(row: Dict) -> str:
+    """「01/23(六) 上午 2人」。"""
+    d = date.fromisoformat(row["日期"])
+    return f"{d:%m/%d}({_WEEKDAYS[d.weekday()]}) {row['時段']} {row['人數']}人"
+
+
+def summary_text(rows: List[Dict], limit: int = 0, sep: str = "、") -> str:
+    """日期＋人數一起列；limit>0 時超過的寫「…等 N 個時段」。"""
+    shown = rows[:limit] if limit else rows
+    text = sep.join(label(r) for r in shown)
+    return text + (f"{sep}…等 {len(rows)} 個時段" if limit and len(rows) > limit else "")
 
 
 def _login_getter(env: str, email: str, password: str) -> Callable[[str], str]:

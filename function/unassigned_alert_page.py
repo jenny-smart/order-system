@@ -2,6 +2,7 @@
 """未配班提醒頁（功能選單「未配班提醒」）＋全域提醒（ordersapp 每頁都會呼叫 render_watcher）。
 
 變更紀錄
+- 2026-12-02：視窗、狀態列、桌面通知同時顯示日期與人數（例「01/23(六) 上午 2人」）。
 - 2026-12-02：新增（Jenny）。每 30 分鐘讀後台班表，設定的日期區間（可多個）內某時段未配班正式專員
   ≥ 提醒人數（預設 2）就跳視窗；瀏覽器允許的話也發桌面通知。邏輯在 shared/unassigned_alert.py。
   · 開啟後切到其他功能也會繼續檢查（網頁分頁要開著、帳密要填著）。
@@ -77,7 +78,7 @@ def _run_check(env: str, email: str, password: str, now: datetime) -> list:
 
 def _browser_notify(rows: list, stamp: str) -> None:
     """瀏覽器允許的話發桌面通知（分頁在背景也看得到）；不允許就算了，畫面上的視窗照樣會跳。"""
-    body = "；".join(f"{r['日期'][5:].replace('-', '/')} {r['時段']} {r['人數']}人" for r in rows[:6])
+    body = ua.summary_text(rows, limit=6, sep="\n")
     _html(f"""<script>
       // {stamp}
       try {{
@@ -89,11 +90,16 @@ def _browser_notify(rows: list, stamp: str) -> None:
     </script>""", 1)
 
 
+def _table(rows: list) -> pd.DataFrame:
+    """日期加星期，其餘欄位照舊。"""
+    return pd.DataFrame([{**r, "日期": ua.label(r).split(" ")[0]} for r in rows])
+
+
 def _show_dialog(rows: list, threshold: int) -> None:
     @st.dialog("🔔 未配班提醒", width="large")
     def _dlg():
-        st.warning(f"有 {len(rows)} 個時段未配班 ≥ {threshold} 人（不算檸檬人）")
-        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+        st.warning(f"未配班 ≥ {threshold} 人（不算檸檬人）：\n\n" + "\n".join(f"- **{ua.label(r)}**" for r in rows))
+        st.dataframe(_table(rows), hide_index=True, width="stretch")
         if st.button("我知道了", key="ua_ack", width="stretch"):
             st.rerun()
 
@@ -106,7 +112,7 @@ def _status_line(now: datetime) -> str:
         return "🔔 未配班提醒已開啟：準備檢查…"
     rows = st.session_state.get(_RESULT) or []
     nxt = last + timedelta(minutes=ua.CHECK_MINUTES)
-    found = f"{len(rows)} 個時段達提醒人數" if rows else "沒有達提醒人數的時段"
+    found = ua.summary_text(rows, limit=8) if rows else "沒有達提醒人數的時段"
     return f"🔔 未配班提醒已開啟｜{last:%H:%M} 檢查：{found}｜下次約 {nxt:%H:%M}"
 
 
@@ -204,7 +210,7 @@ def render(backend_email: str, backend_password: str, env: str) -> None:
             if st.session_state.get(_ERROR):
                 st.error(st.session_state[_ERROR])
             elif rows:
-                st.warning(f"有 {len(rows)} 個時段未配班 ≥ {_settings()['threshold']} 人")
-                st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+                st.warning(f"未配班 ≥ {_settings()['threshold']} 人：" + ua.summary_text(rows))
+                st.dataframe(_table(rows), hide_index=True, width="stretch")
             else:
                 st.success("設定的日期區間內，沒有時段達到提醒人數。")
