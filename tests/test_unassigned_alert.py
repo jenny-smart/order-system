@@ -47,7 +47,8 @@ class CheckTest(unittest.TestCase):
         ])
         calls = []
         rows = ua.check("prod", "e", "p", [("2027-01-23", "2027-01-23"), ("2027-01-24", "2027-01-24")], 2,
-                        date(2027, 1, 1), get_html=lambda d: calls.append(d) or html)
+                        date(2027, 1, 1), get_html=lambda d: calls.append(d) or html,
+                        reserve_finder=lambda *a: [])
         self.assertEqual(calls, ["2027-01-18"])
         self.assertEqual([(r["日期"], r["時段"], r["人數"]) for r in rows],
                          [("2027-01-23", "上午", 2), ("2027-01-24", "全天", 2)])
@@ -57,6 +58,31 @@ class CheckTest(unittest.TestCase):
     def test_no_ranges_no_backend(self):
         self.assertEqual(ua.check("prod", "e", "p", [], 2, date(2027, 1, 1),
                                   get_html=lambda d: self.fail("不應讀後台")), [])
+
+
+class ReserveTest(unittest.TestCase):
+    def test_reserves_count_toward_threshold_and_progress(self):
+        html = week_html([("01-23<br>(六)", {"14:00-17:00": ["4林阿花3"], "09:00-12:00": ["4王小美3"]})])
+        reserves = [
+            {"order_no": "LC1", "service_date": "2027-01-23", "period": "14:00-17:00", "staff": "陳大文 X 檸檬人1"},
+            {"order_no": "LC2", "service_date": "2027-01-24", "period": "09:00-11:00", "staff": "甲甲 X 乙乙"},
+            {"order_no": "LC3", "service_date": "2027-01-24", "period": "18:00-21:00", "staff": "丙 X 丁"},
+            {"order_no": "LC4", "service_date": "2027-02-01", "period": "09:00-12:00", "staff": "戊 X 己"},
+        ]
+        seen, steps = [], []
+        rows = ua.check("prod", "e", "p", [("2027-01-23", "2027-01-24")], 2, date(2027, 1, 1),
+                        get_html=lambda d: html, reserve_finder=lambda *a: seen.append(a[3]) or reserves,
+                        progress=lambda f, t: steps.append(f))
+        self.assertEqual(seen, [["2027-01-23", "2027-01-24"]])
+        self.assertEqual([(r["日期"], r["時段"], r["人數"], r["未配班"], r["保留單"]) for r in rows],
+                         [("2027-01-23", "下午", 2, 1, 1), ("2027-01-24", "上午", 2, 0, 2)])
+        self.assertEqual(rows[0]["保留單專員"], "陳大文（LC1）")
+        self.assertEqual(steps, sorted(steps))
+        self.assertEqual(steps[-1], 1.0)
+
+    def test_group_of_period(self):
+        self.assertEqual([ua.group_of_period(p) for p in ("09:00-12:00", "13:00-17:00", "09:30-15:30", "18:00-21:00", "")],
+                         ["上午", "下午", "全天", None, None])
 
 
 class FakeWs:
