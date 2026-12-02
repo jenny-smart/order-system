@@ -15,6 +15,8 @@
 - 推算人數：卡片有「N人M小時」直接用；沒有則用（總金額－車馬費）÷（時數×每人時單價）推算，
   VIP／一般客單價都試，能整除才採用；再不行用卡片上已配班的專員人數。都推不出來只寫金額。
 - 「比對對話結果」留白，下一步（LINE 對話比對）再填。只讀後台，不修改後台。
+2026-12-02
+- parse_list_html 補上修改頁連結（edit_url／purchase_id），供近日期訂單檢查讀客人備註。
 
 手動執行（預設今天、台北＋台中）：
     python -m shared.line_compare_sheet --start 2026-11-12 --end 2026-11-12 --regions 台北 --dry-run
@@ -139,6 +141,11 @@ def parse_list_html(html: str) -> list[dict]:
         link = tr.find("a", href=re.compile(r"chat\.line\.biz"))
         item["line_url"] = str(link.get("href") or "").strip() if link else ""
         item["staff_count"] = len(tr.select('a[href*="schedule/edit"]'))
+        # 修改頁連結（同 memo.parse_purchase_list_page）；讀明細（客人備註等）要用
+        edit = tr.select_one('a[href*="/purchase/edit/"]')
+        href = str(edit.get("href") or "").strip() if edit else ""
+        item["edit_url"] = f"{memo.BASE_URL}{href}" if href.startswith("/") else href
+        item["purchase_id"] = memo.get_purchase_id_from_edit_url(item["edit_url"])
         items[item["order_no"]] = item
     return list(items.values())
 
