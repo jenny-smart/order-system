@@ -1,8 +1,12 @@
 # ============================================================
 # 檔名：ordersapp.py
-# 版本：v8.96
+# 版本：v8.97
 # 模組：服務訂單系統主畫面／統一功能選單
-# 最後更新：2026-11-28
+# 最後更新：2026-12-02
+#
+# v8.97
+# - 新增獨立功能「近日期訂單檢查」（function/close_date_check_page.py），放在 D 類「金額期間檢查」下方：
+#   今天以後同電話的訂單服務日期相差 ≤ 門檻天數（預設 6）、且至少一筆非代客預訂 → 列出，抓重複下單。
 #
 # v8.96
 # - 修正 v8.95 清模組重載時，多個分頁同時匯入 orders／shared.text_parsing 造成 _DeadlockError：
@@ -110,7 +114,7 @@ import threading as _threading
 import time as _time
 
 _IMPORT_LOCK = _sys.__dict__.setdefault("_ordersapp_import_lock", _threading.RLock())
-_PAGE_MODULES = ('function.ui_common', 'function.consistency_check', 'function.calendar_check', 'function.cleaner_next_day_reminder', 'function.weekend_reminder_page', 'function.no_line_link_search', 'function.line_compare_page', 'function.price_period_check_page', 'function.customer_memo_query', 'function.bonus_note', 'function.cleaning_pattern_ui', 'function.main_sub_order_ui', 'function.order_creation', 'function.line_notice_generator', 'function.completed_booking_notice', 'function.next_appointment_list', 'function.rating_complaint_page', 'function.rating_booking_order_page', 'function.sheet_link_tool', 'function.next_service_time_updater', 'function.member_preferences', 'function.member_phone_lookup', 'function.batch_booking_optimized', 'function.cloud_batch_booking', 'function.reserve_menu', 'function.lemon_staff_replacement', 'function.unassigned_staff_page')
+_PAGE_MODULES = ('function.ui_common', 'function.consistency_check', 'function.calendar_check', 'function.cleaner_next_day_reminder', 'function.weekend_reminder_page', 'function.no_line_link_search', 'function.line_compare_page', 'function.price_period_check_page', 'function.close_date_check_page', 'function.customer_memo_query', 'function.bonus_note', 'function.cleaning_pattern_ui', 'function.main_sub_order_ui', 'function.order_creation', 'function.line_notice_generator', 'function.completed_booking_notice', 'function.next_appointment_list', 'function.rating_complaint_page', 'function.rating_booking_order_page', 'function.sheet_link_tool', 'function.next_service_time_updater', 'function.member_preferences', 'function.member_phone_lookup', 'function.batch_booking_optimized', 'function.cloud_batch_booking', 'function.reserve_menu', 'function.lemon_staff_replacement', 'function.unassigned_staff_page')
 
 
 def _load_modules():
@@ -191,6 +195,7 @@ from function import weekend_reminder_page as _weekend_reminder_page
 from function import no_line_link_search as _no_line_link_page
 from function import line_compare_page as _line_compare_page
 from function import price_period_check_page as _price_period_check_page
+from function import close_date_check_page as _close_date_check_page
 from function import customer_memo_query as _customer_memo_page
 from function import bonus_note as _bonus_note_page
 from function import order_creation as _order_creation_page
@@ -311,6 +316,7 @@ FUNCTION_OPTIONS = [
     ("查詢無LINE連結訂單：搜尋訂購資訊裡沒有LINE連結的訂單。", "orders", "查詢無LINE連結訂單"),
     ("代客預訂LINE比對：撈出訂購日期區間內已付款／待付款的代客預訂訂單，貼到內勤工作表單「line比對」分頁，供比對 LINE 對話。", "orders", "代客預訂LINE比對"),
     ("金額期間檢查：掃訂購日期／服務日期區間的訂單，找出改期跨大掃除期間（或平日↔假日）後金額沒重算、需重新成立的訂單。", "orders", "金額期間檢查"),
+    ("近日期訂單檢查：今天以後同一位客人服務日期很接近、且至少一筆是客人自己下的（非代客預訂）訂單，抓重複下單。", "orders", "近日期訂單檢查"),
     # ---------- E. LINE 通知／提醒 ----------
     ("批次成單預約完成通知：批次建單後，依排程工作表把同一客人的多筆訂單合成一則 LINE 預約完成通知（先核對日曆與後台），並寫回工作表。", "orders", "已成單預約完成通知"),
     ("LINE 通知產生器：輸入訂單編號（含儲值金購買單）補產生通知訊息，支援多筆同時產生；可選擇標記日曆有無行程。", "orders", "LINE 通知產生器"),
@@ -521,6 +527,8 @@ elif mode == "代客預訂LINE比對":
     _line_compare_page.render(backend_email, backend_password, env)
 elif mode == "金額期間檢查":
     _price_period_check_page.render(backend_email, backend_password, env)
+elif mode == "近日期訂單檢查":
+    _close_date_check_page.render(backend_email, backend_password, env)
 elif mode == "客人備註查詢":
     _customer_memo_page.render(backend_email, backend_password, env)
 elif mode == "儲值獎金備註":
