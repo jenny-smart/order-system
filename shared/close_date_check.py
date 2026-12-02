@@ -8,6 +8,8 @@
   但兩筆都是代客預訂的不列（客服自己排的）；代客預訂＋客人自訂、客人自訂＋客人自訂都列。
 - 標示：同日同時段 🔴 疑似重複下單／同日不同時段 🟠 需確認／相差 1～3 天 🟡 需確認／4 天以上 ⚪ 提醒。
 - 固定每週服務的客人剛好相差 7 天是正常的，所以門檻預設 6 天。只讀後台，不修改後台。
+- 加速：各段查詢同時 4 個並行（共用登入 session）；加 progress 回呼，頁面顯示即時進度。
+- 同日的組合（🔴／🟠）讀兩筆明細的客人備註，任一筆標示合併訂單（含「合併」）就不列。
 
 手動執行（預設今天起 30 天、台北＋台中）：
     python -m shared.close_date_check --days 30 --gap 6 --regions 台北
@@ -27,6 +29,10 @@ DEFAULT_DAYS = 30
 MAX_DAYS = 90
 DEFAULT_GAP = 6
 CHUNK_DAYS = 7
+FETCH_WORKERS = 4
+PHASE_FETCH = "查詢訂單"
+PHASE_MEMO = "讀取客人備註"
+MERGE_KEYWORD = "合併"  # 合併訂單客人備註：「A＋B合併訂單，…」（主子單）、「A＋B合併2人3小時」（訂單轉換）
 
 LEVELS = (  # 排序用：數字小的排前面
     (0, "🔴 疑似重複下單"),
@@ -67,8 +73,24 @@ def source_text(row_text: str) -> str:
 # ------------------------------------------------------------
 # 後台查詢
 # ------------------------------------------------------------
-def fetch_upcoming_orders(session, start: date, end: date, log=None) -> list[dict]:
-    """服務日期 start～end（含）內、已付款／待付款的訂單（含代客預訂），依訂單編號去重。"""
+def date_chunks(start: date, end: date) -> list[tuple[date, date]]:
+    chunks = []
+    chunk_start = start
+    while chunk_start <= end:
+        chunk_end = min(chunk_start + timedelta(days=CHUNK_DAYS - 1), end)
+        chunks.append((chunk_start, chunk_end))
+        chunk_start = chunk_end + timedelta(days=1)
+    return chunks
+
+
+def fetch_upcoming_orders(session, start: date, end: date, log=None, progress=None) -> list[dict]:
+    """服務日期 start～end（含）內、已付款／待付款的訂單（含代客預訂），依訂單編號去重。
+
+    每段（7 天 × 付款狀態）是一個查詢，同時 FETCH_WORKERS 個並行（共用同一個登入 session，
+    與 memo.enrich_items_from_detail 相同做法）；每段內的翻頁仍依序。
+    progress(階段, 已完成, 總數, 目前累計訂單筆數)：階段＝「查詢訂單」；開始前以 0 呼叫，之後每查完一段呼叫一次（在呼叫端執行緒）。
+    """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
     from memo_system import memo
 
     log = log or (lambda m: None)
@@ -77,24 +99,40 @@ def fetch_upcoming_orders(session, start: date, end: date, log=None) -> list[dic
     if (end - start).days + 1 > MAX_DAYS:
         raise ValueError(f"一次最多查 {MAX_DAYS} 天")
 
+    tasks = [(s, e, code, name) for s, e in date_chunks(start, end) for code, name in STATUSES]
+    total = len(tasks)
+
+    def _one(task):
+        s, e, code, _name = task
+        params = memo.blank_list_params()
+        params["clean_date_s"] = s.strftime("%Y-%m-%d")
+        params["clean_date_e"] = e.strftime("%Y-%m-%d")
+        params["purchase_status"] = code
+        return _fetch_list(session, params)
+
+    results: dict[int, list[dict]] = {}
+    seen: set[str] = set()
+    if progress:
+        progress(PHASE_FETCH, 0, total, 0)
+    with ThreadPoolExecutor(max_workers=min(FETCH_WORKERS, total)) as pool:
+        futures = {pool.submit(_one, task): i for i, task in enumerate(tasks)}
+        for done, future in enumerate(as_completed(futures), start=1):
+            i = futures[future]
+            s, e, _code, name = tasks[i]
+            results[i] = future.result()  # 任一段失敗就整個失敗，避免漏單卻顯示「沒有日期接近的訂單」
+            seen.update(x["order_no"] for x in results[i])
+            log(f"[服務日期 {s:%m/%d}～{e:%m/%d}｜{name}] {len(results[i])} 筆")
+            if progress:
+                progress(PHASE_FETCH, done, total, len(seen))
+
+    # 依固定順序合併（同一段先已付款再待付款），結果不受並行完成先後影響
     orders: dict[str, dict] = {}
-    chunk_start = start
-    while chunk_start <= end:
-        chunk_end = min(chunk_start + timedelta(days=CHUNK_DAYS - 1), end)
-        count = 0
-        for status_code, status_name in STATUSES:
-            params = memo.blank_list_params()
-            params["clean_date_s"] = chunk_start.strftime("%Y-%m-%d")
-            params["clean_date_e"] = chunk_end.strftime("%Y-%m-%d")
-            params["purchase_status"] = status_code
-            for item in _fetch_list(session, params):
-                if item["order_no"] in orders:
-                    continue
-                item["purchase_status_text"] = status_name
+    for i, task in enumerate(tasks):
+        for item in results[i]:
+            if item["order_no"] not in orders:
+                item["purchase_status_text"] = task[3]
                 orders[item["order_no"]] = item
-                count += 1
-        log(f"[服務日期 {chunk_start:%m/%d}～{chunk_end:%m/%d}] 已付款＋待付款 {count} 筆")
-        chunk_start = chunk_end + timedelta(days=1)
+    log(f"服務日期 {start:%m/%d}～{end:%m/%d} 已付款＋待付款共 {len(orders)} 筆")
     return list(orders.values())
 
 
@@ -167,15 +205,54 @@ def find_close_orders(items: list[dict], today: date, max_gap: int = DEFAULT_GAP
     return pairs
 
 
-def check(session, today: date, days: int = DEFAULT_DAYS, max_gap: int = DEFAULT_GAP, log=None) -> dict:
-    """查今天～今天＋days-1 的訂單並比對；回傳 {"orders": 筆數, "pairs": [...]}。"""
+def is_merged_memo(memo_text: str) -> bool:
+    return MERGE_KEYWORD in str(memo_text or "")
+
+
+def exclude_merged(session, pairs: list[dict], items: list[dict], log=None, progress=None) -> tuple[list[dict], int]:
+    """同日的組合（🔴／🟠）讀兩筆訂單明細的客人備註，任一筆標示合併訂單就不列；回傳（保留的組合, 排除組數）。
+
+    只有同日組合需要讀明細，筆數少；其他天數的組合不讀明細、直接保留。
+    """
+    from memo_system import memo
+
+    log = log or (lambda m: None)
+    same_day = [p for p in pairs if p["相差天數"] == 0]
+    if not same_day:
+        return pairs, 0
+    by_no = {x["order_no"]: x for x in items}
+    nos = sorted({no for p in same_day for no in (p["訂單A"], p["訂單B"]) if no in by_no})
+    total = len(nos)
+    if progress:
+        progress(PHASE_MEMO, 0, total, total)
+    log(f"[同日組合] {len(same_day)} 組，讀取 {total} 筆訂單明細的客人備註")
+    targets = [by_no[no] for no in nos]
+    memo.enrich_items_from_detail(session, targets, log=log)
+    if progress:
+        progress(PHASE_MEMO, total, total, total)
+    merged = {x["order_no"] for x in targets if is_merged_memo(x.get("customer_memo", ""))}
+    kept = [p for p in pairs if not (p["相差天數"] == 0 and ({p["訂單A"], p["訂單B"]} & merged))]
+    excluded = len(pairs) - len(kept)
+    if excluded:
+        log(f"[同日組合] 客人備註標示合併訂單，排除 {excluded} 組")
+    return kept, excluded
+
+
+def check(session, today: date, days: int = DEFAULT_DAYS, max_gap: int = DEFAULT_GAP, log=None,
+          progress=None) -> dict:
+    """查今天～今天＋days-1 的訂單並比對；回傳 {"orders": 筆數, "pairs": [...], "merged_excluded": 組數}。
+
+    progress(階段, 已完成, 總數, 筆數)：見 fetch_upcoming_orders／exclude_merged。
+    """
     if days < 1:
         raise ValueError("天數至少 1 天")
     if max_gap < 0:
         raise ValueError("門檻天數不可小於 0")
     end = today + timedelta(days=days - 1)
-    items = fetch_upcoming_orders(session, today, end, log=log)
-    return {"orders": len(items), "start": today, "end": end, "pairs": find_close_orders(items, today, max_gap)}
+    items = fetch_upcoming_orders(session, today, end, log=log, progress=progress)
+    pairs = find_close_orders(items, today, max_gap)
+    pairs, excluded = exclude_merged(session, pairs, items, log=log, progress=progress)
+    return {"orders": len(items), "start": today, "end": end, "pairs": pairs, "merged_excluded": excluded}
 
 
 def phone_search_url(base_url: str, phone: str) -> str:
@@ -209,7 +286,8 @@ def run(env: str = "prod", days: int = DEFAULT_DAYS, max_gap: int = DEFAULT_GAP,
             res = check(memo.login(), today, days, max_gap)
             result[region] = res
             # 紀錄只印筆數與訂單編號，不印客戶姓名、電話
-            print(f"{region} 訂單 {res['orders']} 筆，日期接近 {len(res['pairs'])} 組", flush=True)
+            print(f"{region} 訂單 {res['orders']} 筆，日期接近 {len(res['pairs'])} 組"
+                  f"（合併訂單排除 {res['merged_excluded']} 組）", flush=True)
             for p in res["pairs"]:
                 print(f"  {p['標示']} {p['訂單A']}({p['A服務日期']}) ↔ {p['訂單B']}({p['B服務日期']}) {p['類型']}",
                       flush=True)

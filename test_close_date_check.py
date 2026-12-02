@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""近日期訂單檢查：代客／自訂組合、門檻天數、今天以前與保留帳號排除、查詢參數。"""
+"""近日期訂單檢查：代客／自訂組合、門檻天數、今天以前與保留帳號排除、查詢參數與並行、進度、合併訂單排除。"""
 import unittest
 from datetime import date
 from types import SimpleNamespace
@@ -118,12 +118,84 @@ class FetchTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             cdc.fetch_upcoming_orders(MagicMock(), date(2026, 12, 1), date(2027, 3, 31))
 
+    def test_progress_and_merge_order_are_deterministic(self):
+        def fake_get(session, url, params=None, **kw):
+            if params["page"] != "1":
+                return SimpleNamespace(text=page(), raise_for_status=lambda: None)
+            # 同一張單在兩種狀態都出現時，固定採「已付款」（STATUSES 第一個）
+            html = page(card("LC1", status="已付款" if params["purchase_status"] == "1" else "待付款"))
+            return SimpleNamespace(text=html, raise_for_status=lambda: None)
+
+        calls = []
+        with patch("memo_system.memo.session_get", side_effect=fake_get):
+            rows = cdc.fetch_upcoming_orders(MagicMock(), date(2026, 12, 2), date(2026, 12, 15),
+                                             progress=lambda *a: calls.append(a))
+        self.assertEqual(calls[0], (cdc.PHASE_FETCH, 0, 4, 0))
+        self.assertEqual(calls[-1], (cdc.PHASE_FETCH, 4, 4, 1))
+        self.assertEqual([c[1] for c in calls], [0, 1, 2, 3, 4])
+        self.assertEqual([(r["order_no"], r["purchase_status_text"]) for r in rows], [("LC1", "已付款")])
+
+    def test_failed_chunk_fails_whole_check(self):
+        def fake_get(session, url, params=None, **kw):
+            if params["clean_date_s"] == "2026-12-09":
+                raise RuntimeError("timeout")
+            return SimpleNamespace(text=page(), raise_for_status=lambda: None)
+
+        with patch("memo_system.memo.session_get", side_effect=fake_get), self.assertRaises(RuntimeError):
+            cdc.fetch_upcoming_orders(MagicMock(), date(2026, 12, 2), date(2026, 12, 10))
+
     def test_check_queries_from_today(self):
-        with patch.object(cdc, "fetch_upcoming_orders", return_value=items(card("LC1"), card("LC2"))) as fetch:
+        with patch.object(cdc, "fetch_upcoming_orders", return_value=items(card("LC1"), card("LC2"))) as fetch, \
+                patch("memo_system.memo.enrich_items_from_detail", side_effect=lambda s, xs, **kw: xs):
             result = cdc.check(MagicMock(), TODAY, days=30, max_gap=6)
         self.assertEqual(fetch.call_args.args[1:], (TODAY, date(2026, 12, 31)))
-        self.assertEqual((result["orders"], len(result["pairs"])), (2, 1))
+        self.assertEqual((result["orders"], len(result["pairs"]), result["merged_excluded"]), (2, 1, 0))
 
+
+class MergedOrderTest(unittest.TestCase):
+    def _run(self, memos, cards, progress=None):
+        def enrich(session, xs, **kw):
+            self.read = sorted(x["order_no"] for x in xs)
+            for x in xs:
+                x["customer_memo"] = memos.get(x["order_no"], "")
+            return xs
+
+        its = items(*cards)
+        pairs = cdc.find_close_orders(its, TODAY)
+        with patch("memo_system.memo.enrich_items_from_detail", side_effect=enrich):
+            return cdc.exclude_merged(MagicMock(), pairs, its, progress=progress)
+
+    def test_same_day_pair_with_merge_memo_is_excluded(self):
+        for memo_text in ("LC1＋LC2合併訂單，2人-09-13點＋1人-14-17點", "LC1＋LC2合併2人3小時"):
+            kept, excluded = self._run({"LC2": memo_text},
+                                       [card("LC1"), card("LC2", period="14:00 - 17:00")])
+            self.assertEqual((kept, excluded), ([], 1), memo_text)
+
+    def test_same_day_pair_without_merge_memo_is_kept(self):
+        kept, excluded = self._run({"LC1": "請帶拖鞋"}, [card("LC1"), card("LC2")])
+        self.assertEqual((len(kept), excluded), (1, 0))
+        self.assertTrue(kept[0]["標示"].startswith("🔴"))
+
+    def test_only_same_day_orders_are_read_and_other_gaps_kept(self):
+        calls = []
+        kept, excluded = self._run(
+            {"LC1": "LC1＋LC2合併訂單"},
+            [card("LC1"), card("LC2", period="14:00 - 17:00"), card("LC3", service="2026-12-07 (一)")],
+            progress=lambda *a: calls.append(a))
+        self.assertEqual(self.read, ["LC1", "LC2"])  # LC3 不是同日組合，不讀明細
+        self.assertEqual(excluded, 1)
+        self.assertEqual(sorted((p["訂單A"], p["訂單B"]) for p in kept), [("LC1", "LC3"), ("LC2", "LC3")])
+        self.assertEqual(calls, [(cdc.PHASE_MEMO, 0, 2, 2), (cdc.PHASE_MEMO, 2, 2, 2)])
+
+    def test_no_same_day_pairs_reads_nothing(self):
+        with patch("memo_system.memo.enrich_items_from_detail") as enrich:
+            its = items(card("LC1"), card("LC2", service="2026-12-07 (一)"))
+            kept, excluded = cdc.exclude_merged(MagicMock(), cdc.find_close_orders(its, TODAY), its)
+        enrich.assert_not_called()
+        self.assertEqual((len(kept), excluded), (1, 0))
+
+
+class PhoneTest(unittest.TestCase):
     def test_phone_search_url(self):
         url = cdc.phone_search_url("https://b/", "0953-655-686")
         self.assertTrue(url.startswith("https://b/purchase?"))
