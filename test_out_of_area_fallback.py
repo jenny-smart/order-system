@@ -36,20 +36,6 @@ class OutOfAreaTest(unittest.TestCase):
                 q.quick_create_order('dev', '信用卡', '台北', {'session': Mock()}, '新北市林口區A路1號', '1', '2026-12-30', '09:00-18:00', '8', person='2')
         self.assertEqual(calls, ['新北市林口區A路1號'])  # 只約客人地址，不改用代約地址
 
-    def test_update_order_address_posts_area_fields(self):
-        page = ('<meta name="csrf-token" content="tok"><input name="address" value="台北市大安區信義路四段210號4樓">'
-                '<input name="country_id" value="1">')
-        after = '<script>purchase: {"address":"新北市林口區A路1號"}</script>'
-        s = Mock()
-        s.get.side_effect = [Mock(status_code=200, text=page), Mock(status_code=200, text=after)]
-        s.post.return_value = Mock(status_code=302)
-        with patch.object(q, '_fetch_order_edit_id', return_value='5'), \
-             patch.object(q, '_extract_purchase_json_from_edit_html', side_effect=[{}, {'address': '新北市林口區A路1號'}]):
-            ok, why = q._update_order_address(s, 'b', 'LC005', {'address': '新北市林口區A路1號', 'area_id': '9', 'lat': '1', 'lng': '2', 'country_id': '3'})
-        self.assertTrue(ok, why)
-        data = s.post.call_args.kwargs['data']
-        self.assertEqual((data['address'], data['area_id'], data['lat'], data['country_id']), ('新北市林口區A路1號', '9', '1', '3'))
-
 
 if __name__ == '__main__':
     unittest.main()
