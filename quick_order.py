@@ -48,6 +48,9 @@
 # - 儲值金補價差第二段（客付補差價單）：年節期間（服務金額設定的大掃除
 #   PART1／PART2）總金額一律以一般客（非VIP）單價計，例：2026 第二階段
 #   VIP 4275、一般客 4650 → 補差價單以 4650 計。第一段儲值金清零單不變。
+# v8.72
+# - 刪除 v8.70 代約地址殘留程式（FALLBACK_BOOKING_ADDRESS、_update_order_address），
+#   成單只會用客人地址，不能改地址。
 # v8.71
 # - 取消 v8.70 代約地址：補勾檸檬人後重查仍沒有時段就直接失敗、不送出訂單，
 #   不再改用「台北市大安區信義路四段210號4樓」約。
@@ -1149,10 +1152,6 @@ def _release_tracked_lemons(tracker, order_failed):
     return "；".join(msgs)
 
 
-FALLBACK_BOOKING_ADDRESS = "台北市大安區信義路四段210號4樓"
-_BOOKING_ADDRESS_INFO = contextvars.ContextVar("booking_address_info", default=None)
-
-
 class OutOfServiceAreaError(Exception):
     """補勾檸檬人成功後重查仍沒有時段：視為此地址不在服務區域。"""
 
@@ -1163,22 +1162,19 @@ _QUICK_CREATE_PARAMS = (
 )
 
 
-def _run_with_lemon_release(args, kwargs, addr_holder=None):
+def _run_with_lemon_release(args, kwargs):
     tracker = []
     reset = _LEMON_TRACKER.set(tracker)
-    reset_addr = _BOOKING_ADDRESS_INFO.set(addr_holder)
     try:
         result = _quick_create_order_impl(*args, **kwargs)
     except Exception as exc:
         _LEMON_TRACKER.reset(reset)
-        _BOOKING_ADDRESS_INFO.reset(reset_addr)
         note = _release_tracked_lemons(tracker, order_failed=True)
         if note:
             wrapped = (OutOfServiceAreaError if isinstance(exc, OutOfServiceAreaError) else Exception)(f"{exc}（{note}）")
             raise wrapped from exc
         raise
     _LEMON_TRACKER.reset(reset)
-    _BOOKING_ADDRESS_INFO.reset(reset_addr)
     note = _release_tracked_lemons(tracker, order_failed=False)
     if note:
         if isinstance(result, dict):
@@ -1191,44 +1187,13 @@ def _run_with_lemon_release(args, kwargs, addr_holder=None):
     return result
 
 
-def _update_order_address(session, base_url, order_no, info):
-    """v8.70：訂單修改頁把地址改回客人真正地址（地址、服務區域、經緯度）。"""
-    edit_id = _fetch_order_edit_id(session, order_no)
-    if not edit_id:
-        return False, f"找不到訂單 {order_no} 的編輯 ID"
-    edit_url = f"{base_url}/purchase/edit/{edit_id}"
-    get_resp = session.get(edit_url, headers=HEADERS, allow_redirects=True)
-    if get_resp.status_code != 200:
-        return False, f"無法開啟編輯頁面：HTTP {get_resp.status_code}"
-    token_m = re.search(r'<meta name="csrf-token" content="([^"]+)"', get_resp.text) or re.search(r'name="_token"[^>]*value="([^"]+)"', get_resp.text)
-    csrf = token_m.group(1) if token_m else ""
-    if not csrf:
-        return False, "無法取得 CSRF token"
-    overrides = {"address": info.get("address", "")}
-    for key in ("area_id", "lat", "lng"):
-        if info.get(key):
-            overrides[key] = info[key]
-    payload = _build_purchase_edit_payload_from_page(get_resp.text, csrf, overrides=overrides)
-    if info.get("country_id") and "country_id" in payload:
-        payload["country_id"] = info["country_id"]
-    post_resp = session.post(edit_url, data=payload,
-                             headers={**HEADERS, "Content-Type": "application/x-www-form-urlencoded"}, allow_redirects=True)
-    if post_resp.status_code not in (200, 302):
-        return False, f"HTTP {post_resp.status_code}"
-    check = session.get(edit_url, headers=HEADERS, allow_redirects=True)
-    now_addr = str((_extract_purchase_json_from_edit_html(check.text) or {}).get("address") or "")
-    if normalize_addr_for_match(now_addr) != normalize_addr_for_match(info.get("address", "")):
-        return False, f"送出後訂單地址仍為「{now_addr}」"
-    return True, ""
-
-
 def quick_create_order(*args, **kwargs):
     """v8.68：包住實際成單；本次補勾的檸檬人成單後沒用到（或訂單失敗）就取消勾班。
 
-    v8.71：不再改用 FALLBACK_BOOKING_ADDRESS 代約。補勾檸檬人後仍查不到時段就直接失敗，
-    不送出任何訂單（補勾的檸檬人照常取消）。
+    v8.71／v8.72：不能改地址代約。一律只用客人填的地址查時段、送單；補勾檸檬人後
+    仍查不到時段就直接失敗，不送出任何訂單（補勾的檸檬人照常取消）。
     """
-    return _run_with_lemon_release(args, kwargs, {})
+    return _run_with_lemon_release(args, kwargs)
 
 def _quick_create_order_impl(
     env_name, payway, region, lookup_result, address, clean_type_id,
@@ -1250,9 +1215,6 @@ def _quick_create_order_impl(
     payway, base_url, session, token = _ctx["payway"], _ctx["base_url"], _ctx["session"], _ctx["token"]
     base_data, phone, member_name = _ctx["base_data"], _ctx["phone"], _ctx["member_name"]
     selected_address = _ctx["selected_address"]
-    _addr_holder = _BOOKING_ADDRESS_INFO.get()
-    if isinstance(_addr_holder, dict):
-        _addr_holder.update({k: str(base_data.get(k) or "") for k in ("address", "area_id", "lat", "lng", "country_id", "fare")})
     slot = f"{date_s}_{period_s}"
     raw_section, token, auto_shift_result = _query_booking_slot_with_lemon_retry(
         session, base_url, payway, base_data, token, slot, allow_auto_lemon_shift,
