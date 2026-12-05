@@ -51,6 +51,8 @@
 # v8.72
 # - 刪除 v8.70 代約地址殘留程式（FALLBACK_BOOKING_ADDRESS、_update_order_address），
 #   成單只會用客人地址，不能改地址。
+# - 儲值金成單沒填地址：會員只有一個地址才沿用；多個地址直接停下，不再自動用第一個。
+# - 批次地址欄有逗號時直接停下，不再只取逗號前那段送單（見 orders.py）。
 # v8.71
 # - 取消 v8.70 代約地址：補勾檸檬人後重查仍沒有時段就直接失敗、不送出訂單，
 #   不再改用「台北市大安區信義路四段210號4樓」約。
@@ -4066,7 +4068,14 @@ def _stored_value_makeup_context(
         raise Exception(f"電話 {phone} 查無會員資料")
     member = member_payload.get("member", {}) or {}
     addr_list = member.get("memberAddressList", []) or []
-    selected_address = address or (addr_list[0].get("address", "") if addr_list else "")
+    # v8.72：不能自行挑地址。沒指定地址時只有「會員剛好只有一個地址」才沿用，多個地址一律停下來請人指定。
+    saved_addresses = [str(a.get("address") or "").strip() for a in addr_list if str(a.get("address") or "").strip()]
+    selected_address = str(address or "").strip()
+    if not selected_address:
+        if len(saved_addresses) == 1:
+            selected_address = saved_addresses[0]
+        elif saved_addresses:
+            raise Exception(f"會員有 {len(saved_addresses)} 個服務地址，請在「指定服務地址」填要約的地址，系統不會自行挑選")
     if not selected_address:
         raise Exception("會員沒有可用服務地址，請先至後台補地址")
     selected_region = region or get_region_by_address(selected_address, ACCOUNTS) or "台北"
